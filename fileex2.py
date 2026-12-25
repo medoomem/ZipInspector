@@ -1421,6 +1421,44 @@ def rar_entry_blocker(f_obj):
 _EXTRACTOR_CACHE = {}
 _SLICE_CACHE = {}        # (url, fetch_start, use_wrapper) -> {'path': str, 'end': int, 'size': int, 'ts': float, 'refs': int}
 _SLICE_CACHE_LOCK = threading.Lock()
+_SLICE_INFLIGHT = {}     # key -> {'event': threading.Event, 'error': Exception|None}
+
+
+def find_bsdtar():
+    """Return path to libarchive-backed bsdtar (supports streaming RAR4/RAR5 from stdin), or None."""
+    if 'bsdtar' in _EXTRACTOR_CACHE:
+        return _EXTRACTOR_CACHE['bsdtar']
+    if os.environ.get("RAR_DISABLE_BSDTAR", "0") == "1":
+        _EXTRACTOR_CACHE['bsdtar'] = None
+        return None
+    candidates = [
+        os.environ.get("RAR_BSDTAR", ""),
+        shutil.which("bsdtar") or "",
+        r"C:\Windows\System32\tar.exe",
+        shutil.which("tar") or "",
+    ]
+    found = None
+    seen = set()
+    for c in candidates:
+        if not c or not os.path.exists(c):
+            continue
+        rp = os.path.realpath(c)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        try:
+            proc = subprocess.run([c, "--version"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+            ver = (proc.stdout + proc.stderr).decode('utf-8', errors='ignore').lower()
+            if 'bsdtar' in ver or 'libarchive' in ver:
+                found = c
+                break
+        except Exception:
+            continue
+    _EXTRACTOR_CACHE['bsdtar'] = found
+    if found:
+        print(f"[rar-init] Streaming bsdtar detected: {found}", flush=True)
+    return found
 
 
 def _cleanup_slice_cache():
@@ -1537,41 +1575,53 @@ def _evict_slice_cache_locked(needed_bytes=0):
             pass
 
 
-def _download_rar_slice_to_file(url, fetch_start, target_end, head_wrap, tail_wrap):
-    """Download [fetch_start, target_end) cleanly (parallelized for slices > 2 MB) into a temp .rar file."""
+def _download_rar_slice_to_file(url, fetch_start, target_end, head_wrap, tail_wrap, label=""):
+    """Download [fetch_start, target_end) cleanly in order with parallel prefetch (no NTFS zero-fill stall)."""
     length = target_end - fetch_start
     tmp = tempfile.NamedTemporaryFile(suffix=".rar", dir=RAR_TMP_DIR, delete=False)
     tmp_path = tmp.name
+    t0 = time.time()
+    workers = max(1, min(8, int(os.environ.get("RAR_DOWNLOAD_WORKERS", "4"))))
     try:
         if head_wrap:
             tmp.write(head_wrap)
         head_len = len(head_wrap)
         if length <= 2 * 1024 * 1024:
             if length > 0:
-                data = _fetch_range_retry(url, fetch_start, length)
-                tmp.write(data)
+                tmp.write(_fetch_range_retry(url, fetch_start, length))
         else:
-            # Pre-allocate file size then write parallel 2 MB chunks at exact offsets
-            tmp.seek(head_len + length - 1)
-            tmp.write(b"\0")
-            tmp.flush()
-            part_sz = 2 * 1024 * 1024
+            # Ordered sequential writes from a parallel sliding window avoid NTFS 280MB+ zero-fill pauses
+            part_sz = 1024 * 1024
             offsets = list(range(0, length, part_sz))
-            write_lock = threading.Lock()
-
-            def dl_part(rel):
-                ln = min(part_sz, length - rel)
-                chunk = _fetch_range_retry(url, fetch_start + rel, ln)
-                with write_lock:
-                    tmp.seek(head_len + rel)
+            ex = ThreadPoolExecutor(max_workers=min(workers, len(offsets)))
+            in_flight = {}
+            next_q = 0
+            written = 0
+            last_log = 0.0
+            try:
+                while next_q < len(offsets) and len(in_flight) < workers + 2:
+                    o = offsets[next_q]
+                    in_flight[next_q] = ex.submit(_fetch_range_retry, url, fetch_start + o, min(part_sz, length - o))
+                    next_q += 1
+                for i in range(len(offsets)):
+                    chunk = in_flight.pop(i).result()
+                    while next_q < len(offsets) and len(in_flight) < workers + 2:
+                        o = offsets[next_q]
+                        in_flight[next_q] = ex.submit(_fetch_range_retry, url, fetch_start + o, min(part_sz, length - o))
+                        next_q += 1
                     tmp.write(chunk)
-
-            with ThreadPoolExecutor(max_workers=min(4, len(offsets))) as ex:
-                futs = [ex.submit(dl_part, o) for o in offsets]
-                for fut in as_completed(futs):
-                    fut.result()
+                    written += len(chunk)
+                    now = time.time()
+                    if now - last_log >= 1.5 or written == length:
+                        last_log = now
+                        spd = written / max(0.001, now - t0)
+                        pct = written / max(1, length) * 100
+                        print(f"[rar-slice] {label or 'slice'}: {format_size(written)} / {format_size(length)} ({pct:.1f}%) @ {format_size(int(spd))}/s", flush=True)
+            finally:
+                for fut in in_flight.values():
+                    fut.cancel()
+                ex.shutdown(wait=False)
         if tail_wrap:
-            tmp.seek(head_len + length)
             tmp.write(tail_wrap)
         tmp.flush()
         tmp.close()
@@ -1589,35 +1639,56 @@ def _download_rar_slice_to_file(url, fetch_start, target_end, head_wrap, tail_wr
         raise
 
 
-def _acquire_rar_slice(url, fetch_start, target_end, fmt, is_solid_blk, use_wrapper, allow_cache=True):
-    """Return (path, is_cached_entry, cache_key). Release with _release_rar_slice()."""
+def _acquire_rar_slice(url, fetch_start, target_end, fmt, is_solid_blk, use_wrapper, allow_cache=True, label=""):
+    """Return (path, is_cached_entry, cache_key). Deduplicates concurrent downloads of the same slice."""
     key = (url, fetch_start, bool(use_wrapper))
-    if allow_cache:
+    inflight_owner = None
+
+    while allow_cache:
         with _SLICE_CACHE_LOCK:
             ent = _SLICE_CACHE.get(key)
             if ent and ent['end'] >= target_end and os.path.exists(ent['path']):
                 ent['refs'] += 1
                 ent['ts'] = time.time()
                 return ent['path'], True, key
+            waiter = _SLICE_INFLIGHT.get(key)
+            if waiter is None:
+                inflight_owner = {'event': threading.Event(), 'error': None}
+                _SLICE_INFLIGHT[key] = inflight_owner
+                break
+        # Another request (e.g. browser + IDM overlap) is already fetching this exact slice — wait for it
+        waiter['event'].wait()
+        if waiter['error'] is not None:
+            raise waiter['error']
 
-    head_wrap, tail_wrap = _rar_slice_wrappers(fmt, is_solid_blk) if use_wrapper else (b"", b"")
-    tmp_path, total_sz = _download_rar_slice_to_file(url, fetch_start, target_end, head_wrap, tail_wrap)
+    try:
+        head_wrap, tail_wrap = _rar_slice_wrappers(fmt, is_solid_blk) if use_wrapper else (b"", b"")
+        tmp_path, total_sz = _download_rar_slice_to_file(url, fetch_start, target_end, head_wrap, tail_wrap, label=label)
 
-    if allow_cache and total_sz <= RAR_SLICE_CACHE_MAX_BYTES:
-        with _SLICE_CACHE_LOCK:
-            old = _SLICE_CACHE.get(key)
-            if old and old['refs'] == 0:
-                try:
-                    if os.path.exists(old['path']):
-                        os.remove(old['path'])
-                except Exception:
-                    pass
-                _SLICE_CACHE.pop(key, None)
-            _evict_slice_cache_locked(total_sz)
-            _SLICE_CACHE[key] = {'path': tmp_path, 'end': target_end, 'size': total_sz,
-                                 'ts': time.time(), 'refs': 1}
-        return tmp_path, True, key
-    return tmp_path, False, None
+        if allow_cache and total_sz <= RAR_SLICE_CACHE_MAX_BYTES:
+            with _SLICE_CACHE_LOCK:
+                old = _SLICE_CACHE.get(key)
+                if old and old['refs'] == 0:
+                    try:
+                        if os.path.exists(old['path']):
+                            os.remove(old['path'])
+                    except Exception:
+                        pass
+                    _SLICE_CACHE.pop(key, None)
+                _evict_slice_cache_locked(total_sz)
+                _SLICE_CACHE[key] = {'path': tmp_path, 'end': target_end, 'size': total_sz,
+                                     'ts': time.time(), 'refs': 1}
+            return tmp_path, True, key
+        return tmp_path, False, None
+    except Exception as e:
+        if inflight_owner is not None:
+            inflight_owner['error'] = e
+        raise
+    finally:
+        if inflight_owner is not None:
+            with _SLICE_CACHE_LOCK:
+                _SLICE_INFLIGHT.pop(key, None)
+            inflight_owner['event'].set()
 
 
 def _release_rar_slice(path, is_cached, key):
@@ -1693,15 +1764,139 @@ def _stream_from_slice_file(tool, tmp_path, f_obj, filename, result=None):
         result['crc'] = crc
 
 
+def _stream_via_bsdtar_stdin(bsdtar, url, fetch_start, target_end, fmt, is_solid_blk, use_wrapper, f_obj, filename, result=None):
+    """Pipe ordered parallel HTTP Range chunks straight into bsdtar/tar.exe stdin — ZERO temp file, instant first byte."""
+    head_wrap, tail_wrap = _rar_slice_wrappers(fmt, is_solid_blk) if use_wrapper else (b"", b"")
+    cmd = [bsdtar, "-xOf", "-"]
+    if is_solid_blk:
+        # Solid block contains earlier entries too; only extract the requested one
+        if any(ch in filename for ch in "*?[]"):
+            raise RuntimeError("Filename has glob characters; falling back to disk extractor.")
+        cmd += ["--", filename]
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stop_feed = threading.Event()
+    feed_err = []
+    err_buf = []
+    length = target_end - fetch_start
+    t0 = time.time()
+    workers = max(1, min(8, int(os.environ.get("RAR_DOWNLOAD_WORKERS", "4"))))
+
+    def _drain_stderr():
+        try:
+            err_buf.append(proc.stderr.read())
+        except Exception:
+            pass
+
+    def _feed_stdin():
+        ex = None
+        in_flight = {}
+        try:
+            if head_wrap:
+                proc.stdin.write(head_wrap)
+            part_sz = 1024 * 1024
+            if length <= part_sz:
+                if length > 0 and not stop_feed.is_set():
+                    proc.stdin.write(_fetch_range_retry(url, fetch_start, length))
+            else:
+                offsets = list(range(0, length, part_sz))
+                ex = ThreadPoolExecutor(max_workers=min(workers, len(offsets)))
+                next_q = 0
+                while next_q < len(offsets) and len(in_flight) < workers + 2:
+                    o = offsets[next_q]
+                    in_flight[next_q] = ex.submit(_fetch_range_retry, url, fetch_start + o, min(part_sz, length - o))
+                    next_q += 1
+                for i in range(len(offsets)):
+                    if stop_feed.is_set():
+                        break
+                    chunk = in_flight.pop(i).result()
+                    while next_q < len(offsets) and len(in_flight) < workers + 2 and not stop_feed.is_set():
+                        o = offsets[next_q]
+                        in_flight[next_q] = ex.submit(_fetch_range_retry, url, fetch_start + o, min(part_sz, length - o))
+                        next_q += 1
+                    proc.stdin.write(chunk)
+            if tail_wrap and not stop_feed.is_set():
+                proc.stdin.write(tail_wrap)
+        except (BrokenPipeError, OSError):
+            pass
+        except Exception as e:
+            feed_err.append(e)
+        finally:
+            for fut in in_flight.values():
+                fut.cancel()
+            if ex is not None:
+                ex.shutdown(wait=False)
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    err_t = threading.Thread(target=_drain_stderr, daemon=True)
+    feed_t = threading.Thread(target=_feed_stdin, daemon=True)
+    err_t.start()
+    feed_t.start()
+
+    sent = 0
+    crc = 0
+    last_log = 0.0
+    base_name = os.path.basename(_norm(filename))
+    try:
+        while True:
+            chunk = proc.stdout.read(256 * 1024)
+            if not chunk:
+                break
+            sent += len(chunk)
+            crc = zlib.crc32(chunk, crc)
+            now = time.time()
+            if now - last_log >= 1.5:
+                last_log = now
+                spd = sent / max(0.001, now - t0)
+                pct = sent / max(1, f_obj['size']) * 100
+                print(f"[rar-stream] {base_name}: {format_size(sent)} / {format_size(f_obj['size'])} ({pct:.1f}%) @ {format_size(int(spd))}/s", flush=True)
+            yield chunk
+        proc.wait(timeout=RAR_EXTRACT_TIMEOUT)
+    except Exception:
+        stop_feed.set()
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+    finally:
+        stop_feed.set()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        feed_t.join(timeout=3)
+        err_t.join(timeout=2)
+        try:
+            proc.stderr.close()
+        except Exception:
+            pass
+
+    if feed_err and sent < f_obj['size']:
+        raise feed_err[0]
+    crc &= 0xFFFFFFFF
+    exp = f_obj.get('crc_int')
+    # Accept verified complete payload even if libarchive warns on a spurious trailing block header
+    if sent == f_obj['size'] and (exp is None or crc == exp):
+        print(f"[rar-done] {base_name}: {format_size(sent)} streamed in {time.time() - t0:.1f}s (OK)", flush=True)
+        if result is not None:
+            result['crc'] = crc
+        return
+    err_txt = b"".join(err_buf).decode('utf-8', errors='ignore').strip()
+    if exp is not None and sent == f_obj['size'] and crc != exp:
+        raise RuntimeError("Streamed bytes failed the CRC32 check (truncated or damaged stream).")
+    raise RuntimeError(err_txt or f"bsdtar stream incomplete ({sent}/{f_obj['size']} bytes, code {proc.returncode})")
+
+
 def stream_rar_extracted_entry(url, f_obj, filename, result=None):
-    """Fetch the needed RAR slice (cached & parallelized), stream-extract via 7z/unrar, and verify integrity."""
+    """Stream-extract compressed/solid RAR entry. Uses live bsdtar stdin pipe for instant first byte
+    (zero temp file), falling back to parallel disk slice + unrar/7z if needed."""
     block = rar_entry_blocker(f_obj)
     if block:
         raise RuntimeError(block)
-    tools = find_rar_extractors()
-    if not tools:
-        raise RuntimeError("No RAR-capable extractor found. Install unrar or 7zz/7z (with RAR5 support), "
-                           "or set the RAR_EXTRACTOR environment variable.")
 
     with ZIP_CACHE_LOCK:
         cached = ZIP_CACHE.get(url) or {}
@@ -1709,12 +1904,49 @@ def stream_rar_extracted_entry(url, f_obj, filename, result=None):
         arch_size = cached.get('file_size')
 
     slice_start, is_solid_blk = _find_slice_start(url, f_obj)
-    raw_end = f_obj['offset'] + f_obj['comp_size'] + 4096
-    target_end = min(raw_end, arch_size) if arch_size else raw_end
+    base_name = os.path.basename(_norm(filename))
+    use_wrapper_first = slice_start > 64
+    fetch_start_first = slice_start if use_wrapper_first else 0
+    exact_end = min(f_obj['offset'] + f_obj['comp_size'], arch_size) if arch_size else (f_obj['offset'] + f_obj['comp_size'])
+    is_rar7 = 'RAR7' in str(f_obj.get('method', ''))
 
-    # Try minimal slice first; if wrapper extraction fails on a solid block, retry from offset 0
-    attempts = [(slice_start if slice_start > 64 else 0, slice_start > 64)]
-    if slice_start > 64 and is_solid_blk:
+    # Fast path: check if slice is already sitting warm on disk (e.g. second file in same solid block)
+    slice_key = (url, fetch_start_first, bool(use_wrapper_first))
+    already_cached = False
+    with _SLICE_CACHE_LOCK:
+        ent = _SLICE_CACHE.get(slice_key)
+        already_cached = bool(ent and ent['end'] >= exact_end and os.path.exists(ent['path']))
+
+    # Live pipe path via bsdtar/tar.exe (instant IDM popup, zero disk wait, works even past 512 MB!)
+    bsdtar = find_bsdtar() if (not already_cached and not is_rar7 and fmt in ('RAR4', 'RAR5')) else None
+    if bsdtar and (not is_solid_blk or not any(ch in filename for ch in "*?[]")):
+        span = exact_end - fetch_start_first
+        if not is_solid_blk or span <= RAR_EXTRACT_MAX_BYTES:
+            print(f"[rar-stream] {base_name} ({format_size(span)} packed -> {format_size(f_obj['size'])}) via live pipe", flush=True)
+            emitted_any = False
+            try:
+                for chunk in _stream_via_bsdtar_stdin(
+                    bsdtar, url, fetch_start_first, exact_end, fmt, is_solid_blk,
+                    use_wrapper_first, f_obj, filename, result=result
+                ):
+                    emitted_any = True
+                    yield chunk
+                return
+            except Exception as e:
+                print(f"[rar-fallback] bsdtar failed for {base_name} ({e}); switching to unrar/7z", flush=True)
+                if emitted_any:
+                    raise
+
+    # Fallback path: parallel disk slice (with dedup + cache) + unrar/7z
+    tools = find_rar_extractors()
+    if not tools:
+        raise RuntimeError("No RAR-capable extractor found. Install unrar or 7zz/7z (with RAR5 support), "
+                           "or set the RAR_EXTRACTOR environment variable.")
+
+    raw_end = exact_end + (0 if use_wrapper_first and not is_solid_blk else 4096)
+    target_end = min(raw_end, arch_size) if arch_size else raw_end
+    attempts = [(fetch_start_first, use_wrapper_first)]
+    if use_wrapper_first and is_solid_blk:
         attempts.append((0, False))
 
     last_err = None
@@ -1728,9 +1960,10 @@ def stream_rar_extracted_entry(url, f_obj, filename, result=None):
             )
             continue
 
+        print(f"[rar-slice] Fetching {base_name} ({format_size(span)} packed -> {format_size(f_obj['size'])}) for {tools[0][0]}", flush=True)
         tmp_path, is_cached, key = _acquire_rar_slice(
             url, fetch_start, target_end, fmt, is_solid_blk, use_wrapper,
-            allow_cache=(span <= RAR_SLICE_CACHE_MAX_BYTES)
+            allow_cache=(span <= RAR_SLICE_CACHE_MAX_BYTES), label=base_name
         )
         try:
             for tool in tools:
@@ -1739,13 +1972,12 @@ def stream_rar_extracted_entry(url, f_obj, filename, result=None):
                     for chunk in _stream_from_slice_file(tool, tmp_path, f_obj, filename, result=result):
                         emitted_any = True
                         yield chunk
+                    print(f"[rar-done] {base_name}: extracted via {tool[0]} (OK)", flush=True)
                     return
                 except Exception as e:
                     last_err = e
                     if emitted_any:
-                        # Cannot seamlessly switch extractors/slices once bytes were yielded to client
                         raise
-            # If we reach here, no bytes were yielded yet: try next attempt (e.g. offset 0)
         finally:
             _release_rar_slice(tmp_path, is_cached, key)
 
@@ -4524,6 +4756,7 @@ def _attachment_headers(filename, length, mime):
         "Content-Type": mime,
         "Content-Length": str(length),
         "Cache-Control": "no-store",
+        "Accept-Ranges": "none",
         "X-Accel-Buffering": "no",
     }
 
@@ -4594,7 +4827,7 @@ def _rar_zip_response(url, matched_files, zip_name):
     if bad:
         return ("Cannot package these RAR entries into a .zip on the fly: " + ", ".join(bad[:5])
                 + (" ..." if len(bad) > 5 else "")), 400
-    if needs_extractor and not find_rar_extractor():
+    if needs_extractor and not find_rar_extractor() and not find_bsdtar():
         return ("Cannot package compressed RAR entries: no RAR-capable extractor found on server. "
                 "Install unrar or 7zz/7z (with RAR5 support), or set RAR_EXTRACTOR."), 400
 
