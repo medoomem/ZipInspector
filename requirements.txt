@@ -12,8 +12,12 @@ gunicorn>=21.2.0; platform_system != "Windows"
 
 # ----------------------------------------------------------------------
 # External tools (NOT installed by pip):
-# - 7-Zip (7z / 7zz with RAR5 support) or WinRAR (unrar):
-#   Only needed to preview compressed RAR entries (e.g. .txt/.json/.png inside solid RARs).
-#   ZIP archives, RAR directory listing, and Stored (uncompressed) RAR downloads work without it.
-#   Tip: If 7z/unrar is in a custom folder, set the RAR_EXTRACTOR environment variable.
+# - bsdtar / libarchive (for live-pipe streaming of compressed RAR4/RAR5 downloads):
+#   * Windows: uses bundled bsdtar.exe next to fileex2.py, PATH, or C:\Windows\System32\tar.exe.
+#   * Linux / Docker / Spaces: install `libarchive-tools` (e.g. apt-get install -y libarchive-tools).
+#   * Override with RAR_BSDTAR, or disable with RAR_DISABLE_BSDTAR=1.
+# - WinRAR (unrar) or 7-Zip (7zz / 7z with RAR5 support):
+#   Fallback for previewing/downloading compressed & solid RAR entries (and RAR7 / huge dicts).
+#   If in a custom folder, set the RAR_EXTRACTOR environment variable.
+# - ZIP archives, RAR directory listing, and Stored (uncompressed) RAR downloads work without either.
 # ----------------------------------------------------------------------
