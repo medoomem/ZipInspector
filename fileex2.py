@@ -16,6 +16,9 @@ import zipfile
 import tempfile
 import threading
 import subprocess
+import atexit
+import socket
+import ipaddress
 import mimetypes
 import urllib.parse
 from flask import Flask, render_template_string, request, Response, stream_with_context, jsonify
@@ -86,8 +89,11 @@ RAR5_SIG = b"Rar!\x1a\x07\x01\x00"
 
 RAR_MAX_ENTRIES = 500000
 RAR_QO_MAX_BYTES = 512 * 1024 * 1024        # refuse absurd Quick Open sizes
-RAR_EXTRACT_MAX_BYTES = 75 * 1024 * 1024    # how far into a RAR we will fetch to unpack one entry
-RAR_EXTRACT_TIMEOUT = 60                    # seconds for the external extractor
+RAR_EXTRACT_MAX_BYTES = int(os.environ.get("RAR_EXTRACT_MAX_BYTES", 512 * 1024 * 1024))
+RAR_EXTRACT_TIMEOUT = int(os.environ.get("RAR_EXTRACT_TIMEOUT", 300))
+RAR_TMP_DIR = os.environ.get("RAR_TMP_DIR") or None
+RAR_SLICE_CACHE_MAX_BYTES = int(os.environ.get("RAR_SLICE_CACHE_MAX_BYTES", 256 * 1024 * 1024))
+ALLOW_PRIVATE_URLS = os.environ.get("ALLOW_PRIVATE_URLS", "0") == "1"
 STORED_LABEL = "Stored (No compression)"
 
 EXT_CATEGORIES = {
@@ -110,11 +116,42 @@ NETWORK_TIMEOUT = (10, 30)
 
 # Reusable keep-alive HTTP session pool (LIFO keeps the warmest TLS socket first)
 _SESSION_POOL = queue.LifoQueue(maxsize=16)
-_RESOLVED_URL_CACHE = {}
+_RESOLVED_URL_CACHE = {}  # url -> (resolved_url, expires_at)
+_RESOLVED_URL_CACHE_LOCK = threading.Lock()
+_RESOLVED_URL_TTL = 900   # 15 min (avoids caching expired pre-signed URLs forever)
+_RESOLVED_URL_MAX = 128
+
 _PREVIEW_CACHE = {}
 _PREVIEW_CACHE_LOCK = threading.Lock()
 
 from contextlib import contextmanager
+
+
+def _validate_public_url(url: str):
+    """Raise ValueError if URL scheme is invalid or resolves to a private/loopback/metadata IP."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc or not parsed.hostname:
+        raise ValueError("Invalid URL scheme. Only HTTP and HTTPS are supported.")
+    if ALLOW_PRIVATE_URLS:
+        return
+    host = parsed.hostname
+    if host.lower() in ('localhost', 'localhost.localdomain'):
+        raise ValueError("Access to local/private hosts is blocked.")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == 'https' else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError(f"Could not resolve hostname '{host}': {e}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            raise ValueError(f"Access to private or reserved IP address ({ip}) is blocked.")
+
+
+def _clear_preview_cache_for_url(url: str):
+    with _PREVIEW_CACHE_LOCK:
+        for k in [k for k in _PREVIEW_CACHE if k[0] == url]:
+            _PREVIEW_CACHE.pop(k, None)
+
 
 @contextmanager
 def borrow_session():
@@ -137,22 +174,55 @@ def borrow_session():
 def resolve_download_url(url: str) -> str:
     if not url:
         return url
-    if url in _RESOLVED_URL_CACHE:
-        return _RESOLVED_URL_CACHE[url]
-    if "dlproxy" in url.lower() or "/download/" in url.lower():
+    now = time.time()
+    with _RESOLVED_URL_CACHE_LOCK:
+        cached = _RESOLVED_URL_CACHE.get(url)
+        if cached:
+            direct, exp = cached
+            if exp > now:
+                return direct
+            _RESOLVED_URL_CACHE.pop(url, None)
+
+    low = url.lower()
+    if "dlproxy" in low:
         return url
-    if "github.com" in url.lower() or "ankergames" in url.lower():
+    if "github.com" in low or "ankergames" in low:
         headers = {
             "User-Agent": DEFAULT_HEADERS["User-Agent"],
             "Accept": "*/*"
         }
         try:
+            _validate_public_url(url)
             with borrow_session() as s:
-                with s.get(url, headers=headers, stream=True, allow_redirects=True, timeout=12) as response:
-                    direct_url = response.url
-                    if direct_url and direct_url != url:
-                        _RESOLVED_URL_CACHE[url] = direct_url
-                        return direct_url
+                direct_url = None
+                try:
+                    resp = s.head(url, headers=headers, allow_redirects=True, timeout=12)
+                    direct_url = resp.url
+                    resp.close()
+                except Exception:
+                    pass
+                if not direct_url or direct_url == url:
+                    rheaders = dict(headers, Range="bytes=0-0")
+                    with s.get(url, headers=rheaders, stream=True, allow_redirects=True, timeout=12) as response:
+                        direct_url = response.url
+                        try:
+                            response.raw.read(16)
+                        except Exception:
+                            pass
+                if direct_url and direct_url != url:
+                    _validate_public_url(direct_url)
+                    with _RESOLVED_URL_CACHE_LOCK:
+                        if len(_RESOLVED_URL_CACHE) >= _RESOLVED_URL_MAX:
+                            expired = [k for k, (_, e) in _RESOLVED_URL_CACHE.items() if e <= now]
+                            for k in expired:
+                                _RESOLVED_URL_CACHE.pop(k, None)
+                            if len(_RESOLVED_URL_CACHE) >= _RESOLVED_URL_MAX:
+                                oldest = min(_RESOLVED_URL_CACHE.keys(), key=lambda k: _RESOLVED_URL_CACHE[k][1])
+                                _RESOLVED_URL_CACHE.pop(oldest, None)
+                        _RESOLVED_URL_CACHE[url] = (direct_url, now + _RESOLVED_URL_TTL)
+                    return direct_url
+        except ValueError:
+            raise
         except Exception as e:
             print(f"Error resolving redirect URL: {e}")
     return url
@@ -162,8 +232,12 @@ def to_dos_time(dt):
     if not dt:
         return 0, 0
     year, month, day, hour, minute, second = dt[:6]
-    if year < 1980:
-        year = 1980
+    year = max(1980, min(2107, int(year)))
+    month = max(1, min(12, int(month)))
+    day = max(1, min(31, int(day)))
+    hour = max(0, min(23, int(hour)))
+    minute = max(0, min(59, int(minute)))
+    second = max(0, min(59, int(second)))
     dos_date = ((year - 1980) << 9) | (month << 5) | day
     dos_time = (hour << 11) | (minute << 5) | (second // 2)
     return dos_time, dos_date
@@ -189,6 +263,8 @@ def infer_category(ext):
 
 
 def format_size(size_bytes):
+    if size_bytes is None:
+        return "Unknown"
     if size_bytes <= 0:
         return "0 B"
     size_name = ("B", "KB", "MB", "GB", "TB", "PB")
@@ -279,13 +355,21 @@ class RangeReader:
             timeout=self.timeout
         )
         try:
-            if r.status_code != 206:
-                raise IOError(f"Server answered HTTP {r.status_code} (expected 206 Partial Content)")
-            tail = r.headers.get("Content-Range", "").rsplit("/", 1)[-1]
-            if not tail.isdigit():
-                raise IOError(f"Missing total file size in Content-Range header: {r.headers.get('Content-Range')}")
             self.requests_count += 1
-            self.size = int(tail)
+            if r.status_code == 206:
+                tail = r.headers.get("Content-Range", "").rsplit("/", 1)[-1]
+                if not tail.isdigit():
+                    raise IOError(f"Missing total file size in Content-Range header: {r.headers.get('Content-Range')}")
+                self.size = int(tail)
+            elif r.status_code == 200:
+                cl = r.headers.get("Content-Length", "")
+                if cl.isdigit() and int(cl) <= 16384:
+                    self.size = int(cl)
+                else:
+                    raise IOError("Server answered HTTP 200 (HTTP Range Requests not supported)")
+            else:
+                raise IOError(f"Server answered HTTP {r.status_code} (expected 206 Partial Content)")
+            _validate_public_url(r.url)
             self.url = r.url
             data = b"".join(r.iter_content(16384))
             self.bytes_read += len(data)
@@ -296,38 +380,60 @@ class RangeReader:
             r.close()
 
     def _get(self, offset, length):
+        result = bytearray()
+        cur = offset
+        remaining = length
         last_err = None
-        for attempt in range(3):
-            self.check_stop()
-            try:
-                r = self.session.get(
-                    self.url,
-                    timeout=self.timeout,
-                    stream=True,
-                    headers={"Range": f"bytes={offset}-{offset + length - 1}", "Accept-Encoding": "identity"}
-                )
+        while remaining > 0:
+            got_this_round = False
+            for attempt in range(4):
+                self.check_stop()
+                retry_wait = 0.4 * (attempt + 1)
                 try:
-                    self.requests_count += 1
-                    if r.status_code != 206:
-                        raise OSError(f"HTTP {r.status_code} (expected 206)")
-                    parts = []
-                    for chunk in r.iter_content(64 * 1024):
-                        self.check_stop()          # abandon a slow-but-flowing download quickly
-                        parts.append(chunk)
-                    data = b"".join(parts)
-                finally:
-                    r.close()
-                if len(data) != length:
-                    raise OSError(f"Short read: got {len(data)} of {length} bytes")
-                self.bytes_read += length
-                return data
-            except ScanStopped:
-                raise
-            except Exception as e:
-                last_err = e
-                if self.stop.wait(0.4 * (attempt + 1)):
-                    raise ScanStopped()
-        raise OSError(f"Range request failed at offset {offset}: {last_err}")
+                    r = self.session.get(
+                        self.url,
+                        timeout=self.timeout,
+                        stream=True,
+                        headers={"Range": f"bytes={cur}-{cur + remaining - 1}", "Accept-Encoding": "identity"}
+                    )
+                    try:
+                        self.requests_count += 1
+                        if r.status_code in (200, 401, 403, 404, 410, 416):
+                            raise ValueError(f"Permanent HTTP {r.status_code} for range {cur}-{cur + remaining - 1}")
+                        if r.status_code in (429, 503):
+                            ra = r.headers.get("Retry-After", "")
+                            if ra.isdigit():
+                                retry_wait = min(10.0, max(0.5, float(ra)))
+                            raise OSError(f"HTTP {r.status_code} (rate limited/unavailable)")
+                        if r.status_code != 206:
+                            raise OSError(f"HTTP {r.status_code} (expected 206)")
+                        parts = []
+                        for chunk in r.iter_content(64 * 1024):
+                            self.check_stop()
+                            if chunk:
+                                parts.append(chunk)
+                        data = b"".join(parts)
+                    finally:
+                        r.close()
+                    if not data:
+                        raise OSError(f"Empty range response at offset {cur}")
+                    if len(data) > remaining:
+                        data = data[:remaining]
+                    result += data
+                    cur += len(data)
+                    remaining -= len(data)
+                    self.bytes_read += len(data)
+                    got_this_round = True
+                    break
+                except (ScanStopped, ValueError):
+                    raise
+                except Exception as e:
+                    last_err = e
+                    if self.stop.wait(retry_wait):
+                        raise ScanStopped()
+            if not got_this_round:
+                raise OSError(f"Range request failed at offset {cur}: {last_err}")
+        return bytes(result)
 
     def read(self, offset, n):
         cap = min(self.size, self.limit) if self.limit else self.size
@@ -341,10 +447,17 @@ class RangeReader:
                 self.window = min(1024 * 1024, self.window * 2)  # dense small files -> scale up to 1 MB
                 self._hits = 0
             return self.buf[offset - self.buf_off:end - self.buf_off]
-        if not self.limit and self.buf and self._hits == 0:
-            self.window = max(64 * 1024, self.window // 2)      # sparse big jumps -> shrink down to 64 KB
+        # Big sparse jump (e.g. hopping over a multi-MB packed file): fetch only 4 KB for the header
+        # instead of wasting 64-256 KB per file.
+        prev_end = self.buf_off + len(self.buf)
+        jump = abs(offset - prev_end) if self.buf else 0
+        if not self.limit and jump > 256 * 1024:
+            fetch = min(max(n, 4096), cap - offset)
+        else:
+            if not self.limit and self.buf and self._hits == 0:
+                self.window = max(64 * 1024, self.window // 2)
+            fetch = min(max(n, self.window), cap - offset)
         self._hits = 0
-        fetch = min(max(n, self.window), cap - offset)
         self.buf = self._get(offset, fetch)
         self.buf_off = offset
         return self.buf[:n]
@@ -412,12 +525,32 @@ def rar5_parse(blk):
             "crc_ok": (zlib.crc32(blk[4:total]) & 0xFFFFFFFF) == stored_crc}
 
 
+def find_rar_signature_offset(data, allow_sfx=False):
+    """Return (fmt, base_offset) or (None, 0). Scans up to 1 MB for SFX executables when allow_sfx=True."""
+    if data.startswith(RAR5_SIG):
+        return "RAR5", 0
+    if data.startswith(RAR4_SIG):
+        return "RAR4", 0
+    if allow_sfx and data.startswith(b"MZ"):
+        idx5 = data.find(RAR5_SIG)
+        idx4 = data.find(RAR4_SIG)
+        candidates = []
+        if idx5 >= 0:
+            candidates.append((idx5, "RAR5"))
+        if idx4 >= 0:
+            candidates.append((idx4, "RAR4"))
+        if candidates:
+            candidates.sort()
+            return candidates[0][1], candidates[0][0]
+    return None, 0
+
+
 def rar5_header_at(rd, off):
     head = rd.read(off, 16)
     if len(head) < 8:
         return None
     hsize, p = vint(head, 4)
-    if hsize == 0 or hsize > 2 * 1024 * 1024:
+    if hsize == 0 or hsize > 2 * 1024 * 1024 or (hasattr(rd, 'size') and off + p + hsize > rd.size):
         raise ValueError(f"implausible header size {hsize}")
     blk = rd.read(off, p + hsize)
     if len(blk) < p + hsize:
@@ -427,23 +560,35 @@ def rar5_header_at(rd, off):
 
 def rar5_extra_records(h):
     """Yield (record_type, blk, body_pos, record_end) for the header's extra area (the LAST bytes of a header)."""
-    blk, total = h['blk'], h['total']
-    epos = total - h['extra']
-    while h['extra'] and epos < total:
+    blk, total, extra = h['blk'], h['total'], h['extra']
+    if not extra:
+        return
+    if extra > total - h['pos']:
+        raise ValueError("extra area exceeds header bounds")
+    epos = total - extra
+    while epos < total:
         rsize, q = vint(blk, epos)
+        rec_end = q + rsize
+        if rsize == 0 or rec_end > total:
+            raise ValueError("extra record out of bounds")
         rtype, r = vint(blk, q)
-        yield rtype, blk, r, q + rsize
-        epos = q + rsize
+        if r > rec_end:
+            raise ValueError("extra record type truncated")
+        yield rtype, blk, r, rec_end
+        epos = rec_end
 
 
 def rar5_file_fields(h):
     """Fields shared by file headers (type 2) and service headers (type 3)."""
     blk, pos = h['blk'], h['pos']
+    body_end = h['total'] - h['extra']
     fflags, pos = vint(blk, pos)
     size, pos = vint(blk, pos)
     _attr, pos = vint(blk, pos)
     mtime_str, crc = "N/A", None
     if fflags & 0x2:
+        if pos + 4 > body_end:
+            raise ValueError("mtime field truncated")
         mt = struct.unpack_from("<I", blk, pos)[0]
         pos += 4
         try:
@@ -451,19 +596,53 @@ def rar5_file_fields(h):
         except (OverflowError, OSError, ValueError):
             pass
     if fflags & 0x4:
+        if pos + 4 > body_end:
+            raise ValueError("crc field truncated")
         crc = struct.unpack_from("<I", blk, pos)[0]
         pos += 4
     comp, pos = vint(blk, pos)
     _host, pos = vint(blk, pos)
     nlen, pos = vint(blk, pos)
+    if pos + nlen > body_end:
+        raise ValueError("filename length exceeds header bounds")
     name = blk[pos:pos + nlen].decode("utf-8", "replace").replace("\\", "/")
-    enc = any(rtype == 1 for rtype, _b, _p, _e in rar5_extra_records(h))
+
+    enc = False
+    blake2sp = None
+    is_redirect = False
+    for rtype, eblk, rpos, rend in rar5_extra_records(h):
+        if rtype == 1:
+            enc = True
+        elif rtype == 2:
+            ht, hp = vint(eblk, rpos)
+            if ht == 0 and hp + 32 <= rend:
+                blake2sp = eblk[hp:hp + 32].hex().upper()
+        elif rtype == 3 and mtime_str == "N/A":
+            try:
+                tflags, tp = vint(eblk, rpos)
+                is_unix = bool(tflags & 0x01)
+                if tflags & 0x02:
+                    if is_unix and tp + 4 <= rend:
+                        ts = struct.unpack_from("<I", eblk, tp)[0]
+                        mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
+                    elif not is_unix and tp + 8 <= rend:
+                        ft = struct.unpack_from("<Q", eblk, tp)[0]
+                        ts = ft / 10_000_000 - 11644473600
+                        mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
+            except (OverflowError, OSError, ValueError, struct.error):
+                pass
+        elif rtype == 5:
+            is_redirect = True
+
+    comp_ver = comp & 0x3F
+    dict_exp = (comp >> 10) & 0x1F
     return {
         "name": name, "size": size, "packed": h['data_size'],
-        "method": (comp >> 7) & 0x7, "dir": bool(fflags & 0x1),
-        "solid": bool(comp & 0x40), "enc": enc,
+        "method": (comp >> 7) & 0x7, "comp_ver": comp_ver, "dict_exp": dict_exp,
+        "dir": bool(fflags & 0x1),
+        "solid": bool(comp & 0x40), "enc": enc, "redirect": is_redirect,
         "prev": bool(h['hflags'] & 0x4), "next": bool(h['hflags'] & 0x8),
-        "crc": crc, "date": mtime_str,
+        "crc": crc, "blake2sp": blake2sp, "date": mtime_str,
     }
 
 
@@ -471,36 +650,44 @@ def rar5_main_info(h, info):
     aflags, _ = vint(h['blk'], h['pos'])
     info["volume"] = bool(aflags & 0x1)
     info["solid"] = bool(aflags & 0x4)
+    if aflags & 0x8:
+        info["has_recovery"] = True
 
 
-def detect_rar5_quick_open(data):
+def detect_rar5_quick_open(data, base_off=0):
     """Return the absolute file offset of the Quick Open service header, or None.
     The locator lives in the main header's EXTRA AREA, which is the LAST `extra` bytes of the header."""
-    if not data.startswith(RAR5_SIG) or len(data) < 24:
+    sub = data[base_off:]
+    if not sub.startswith(RAR5_SIG) or len(sub) < 24:
         return None
     try:
-        hsize, p = vint(data, 12)               # 8-byte signature + 4-byte CRC
-        total = p + hsize                       # absolute end of the main header
-        htype, pos = vint(data, p)
-        if htype != 1 or total > len(data):
+        hsize, p = vint(sub, 12)                # 8-byte signature + 4-byte CRC
+        total = p + hsize                       # offset of main header end relative to base_off
+        htype, pos = vint(sub, p)
+        if htype != 1 or total > len(sub):
             return None
-        hflags, pos = vint(data, pos)
+        hflags, pos = vint(sub, pos)
         extra = 0
         if hflags & 0x1:
-            extra, pos = vint(data, pos)
+            extra, pos = vint(sub, pos)
         if hflags & 0x2:
-            _, pos = vint(data, pos)
+            _, pos = vint(sub, pos)
+        if extra > total - pos:
+            return None
         epos = total - extra
         while extra and epos < total:
-            rsize, q = vint(data, epos)
-            rtype, r = vint(data, q)
+            rsize, q = vint(sub, epos)
+            rec_end = q + rsize
+            if rsize == 0 or rec_end > total:
+                break
+            rtype, r = vint(sub, q)
             if rtype == 1:                      # locator record
-                lflags, r = vint(data, r)
+                lflags, r = vint(sub, r)
                 if lflags & 0x1:                # quick open offset present
-                    raw_off, r = vint(data, r)
+                    raw_off, r = vint(sub, r)
                     if raw_off:
-                        return 8 + raw_off      # relative to the start of the main header
-            epos = q + rsize
+                        return base_off + 8 + raw_off  # relative to main header start
+            epos = rec_end
     except Exception:
         pass
     return None
@@ -510,7 +697,10 @@ def rar5_walk(rd, start, end, info, entries, prog):
     """Walk RAR5 headers from `start` until position >= `end` (or the end-of-archive header).
     Returns the final position; sets info['walk_failed'] on a parse problem."""
     off = start
-    while off < end and len(entries) < RAR_MAX_ENTRIES:
+    while off < end:
+        if len(entries) >= RAR_MAX_ENTRIES:
+            info["notes"].append(f"Reached entry limit ({RAR_MAX_ENTRIES}); remaining entries were not scanned.")
+            break
         rd.check_stop()
         try:
             h = rar5_header_at(rd, off)
@@ -523,6 +713,9 @@ def rar5_walk(rd, start, end, info, entries, prog):
             break
         if not h['crc_ok']:
             info["bad_crc"] = info.get("bad_crc", 0) + 1
+            info["notes"].append(f"Header CRC32 mismatch at offset {off}; stopped walking corrupt region.")
+            info["walk_failed"] = True
+            break
         data_off, t = off + h['total'], h['htype']
         if t == 4:                                            # archive encryption header
             info["enc_headers"] = True
@@ -540,22 +733,36 @@ def rar5_walk(rd, start, end, info, entries, prog):
             f["off"], f["hpos"] = data_off, off
             entries.append(f)
             prog.tick(off, len(entries), f["name"])
+        elif t == 3:
+            try:
+                sf = rar5_file_fields(h)
+                if sf["name"] == "RR" and sf["packed"] > 0:
+                    info["notes"].append(f"Recovery record detected ({format_size(sf['packed'])}); skipped.")
+                elif sf["name"] == "CMT":
+                    info["notes"].append("Archive contains a comment (CMT) service block.")
+            except Exception:
+                pass
         elif t == 5:                                          # end of archive
+            info["eoa_seen"] = True
+            prog.tick(off, len(entries), force=True)
             return max(end, off)
         off = data_off + h['data_size']
-    prog.tick(off, len(entries), force=False)
+    prog.tick(off, len(entries), force=True)
     return off
 
 
-def rar4_walk(rd, info, entries, prog):
-    off = len(RAR4_SIG)
-    while off + 7 <= rd.size and len(entries) < RAR_MAX_ENTRIES:
+def rar4_walk(rd, info, entries, prog, base_off=0):
+    off = base_off + len(RAR4_SIG)
+    while off + 7 <= rd.size:
+        if len(entries) >= RAR_MAX_ENTRIES:
+            info["notes"].append(f"Reached entry limit ({RAR_MAX_ENTRIES}); remaining entries were not scanned.")
+            break
         rd.check_stop()
         try:
             base = rd.read(off, 7)
             if len(base) < 7:
                 break
-            _crc, htype, hflags, hsize = struct.unpack("<HBHH", base)
+            stored_crc, htype, hflags, hsize = struct.unpack("<HBHH", base)
             if hsize < 7:
                 info["notes"].append(f"Bad header size at offset {off}; stopped there.")
                 break
@@ -563,6 +770,12 @@ def rar4_walk(rd, info, entries, prog):
             if len(blk) < hsize:
                 info["notes"].append("Archive truncated inside a header.")
                 break
+            crc_ok = (zlib.crc32(blk[2:hsize]) & 0xFFFF) == stored_crc
+            if not crc_ok:
+                info["bad_crc"] = info.get("bad_crc", 0) + 1
+                if htype in (0x73, 0x74):
+                    info["notes"].append(f"RAR4 header CRC16 mismatch at offset {off}; stopped there.")
+                    break
             add = struct.unpack_from("<I", blk, 7)[0] if hflags & 0x8000 else 0
             data_off = off + hsize
 
@@ -573,41 +786,130 @@ def rar4_walk(rd, info, entries, prog):
                     info["enc_headers"] = True
                     break
             elif htype == 0x74:                               # file header
+                if hsize < 32:
+                    info["notes"].append(f"Truncated RAR4 file header at offset {off}; stopped there.")
+                    break
                 (pack, unp, _host, crc32, ftime, _ver, method, nsz,
                  _attr) = struct.unpack_from("<IIBIIBBHI", blk, 7)
                 pos = 32
                 if hflags & 0x100:                            # 64-bit sizes
+                    if hsize < 40:
+                        info["notes"].append(f"Truncated RAR4 64-bit header at offset {off}; stopped there.")
+                        break
                     hp, hu = struct.unpack_from("<II", blk, pos)
                     pack |= hp << 32
                     unp |= hu << 32
                     pos += 8
+                if pos + nsz > hsize:
+                    info["notes"].append(f"RAR4 filename out of bounds at offset {off}; stopped there.")
+                    break
                 add = pack
-                name = decode_rar4_name(blk[pos:pos + nsz])
-                dt_str = (f"{((ftime >> 25) & 0x7F) + 1980:04d}-{(ftime >> 21) & 0x0F:02d}-{(ftime >> 16) & 0x1F:02d} "
-                          f"{(ftime >> 11) & 0x1F:02d}:{(ftime >> 5) & 0x3F:02d}:{(ftime & 0x1F) * 2:02d}")
+                name = decode_rar4_name(blk[pos:pos + nsz], bool(hflags & 0x200))
+                yr = ((ftime >> 25) & 0x7F) + 1980
+                mo = max(1, min(12, (ftime >> 21) & 0x0F))
+                da = max(1, min(31, (ftime >> 16) & 0x1F))
+                hr = min(23, (ftime >> 11) & 0x1F)
+                mi = min(59, (ftime >> 5) & 0x3F)
+                sc = min(59, (ftime & 0x1F) * 2)
+                dt_str = f"{yr:04d}-{mo:02d}-{da:02d} {hr:02d}:{mi:02d}:{sc:02d}"
                 entries.append({
                     "name": name, "size": unp, "packed": pack,
-                    "method": max(0, method - 0x30),
+                    "method": max(0, method - 0x30), "comp_ver": 0, "dict_exp": 0,
                     "dir": (hflags & 0xE0) == 0xE0, "solid": bool(hflags & 0x10),
-                    "enc": bool(hflags & 0x4), "prev": bool(hflags & 0x1),
-                    "next": bool(hflags & 0x2), "crc": crc32, "date": dt_str,
+                    "enc": bool(hflags & 0x4), "redirect": False,
+                    "prev": bool(hflags & 0x1), "next": bool(hflags & 0x2),
+                    "crc": crc32, "blake2sp": None, "date": dt_str,
                     "off": data_off, "hpos": off
                 })
                 prog.tick(off, len(entries), name)
             elif htype == 0x7B:                               # end of archive
+                info["eoa_seen"] = True
                 break
             off = data_off + add
         except (IndexError, struct.error) as e:
             info["notes"].append(f"Header parse error at offset {off}: {e}")
             break
+    prog.tick(off, len(entries), force=True)
 
 
-def decode_rar4_name(raw):
-    raw = raw.split(b"\0")[0]
+def _decode_rar4_unicode(name_bytes, enc_bytes):
+    """Decode RAR4 LHD_UNICODE (0x200) bit-packed UTF-16LE filename (per unrar encname.cpp)."""
+    if not enc_bytes:
+        return None
+    enc_pos = 1
+    high_byte = enc_bytes[0]
+    enc_len = len(enc_bytes)
+    name_len = len(name_bytes)
+    flags = 0
+    flag_bits = 0
+    dec_pos = 0
+    out = []
+    while enc_pos < enc_len:
+        if flag_bits == 0:
+            flags = enc_bytes[enc_pos]
+            enc_pos += 1
+            flag_bits = 8
+        sw = (flags >> 6) & 0x03
+        flags = (flags << 2) & 0xFF
+        flag_bits -= 2
+        if sw == 0:
+            if enc_pos >= enc_len:
+                break
+            out.append(enc_bytes[enc_pos])
+            enc_pos += 1
+            dec_pos += 1
+        elif sw == 1:
+            if enc_pos >= enc_len:
+                break
+            out.append((high_byte << 8) | enc_bytes[enc_pos])
+            enc_pos += 1
+            dec_pos += 1
+        elif sw == 2:
+            if enc_pos + 1 >= enc_len:
+                break
+            out.append((enc_bytes[enc_pos + 1] << 8) | enc_bytes[enc_pos])
+            enc_pos += 2
+            dec_pos += 1
+        else:
+            if enc_pos >= enc_len:
+                break
+            length = enc_bytes[enc_pos]
+            enc_pos += 1
+            if length & 0x80:
+                if enc_pos >= enc_len:
+                    break
+                corr = enc_bytes[enc_pos]
+                enc_pos += 1
+                count = (length & 0x7F) + 2
+                for _ in range(count):
+                    if dec_pos >= name_len:
+                        break
+                    out.append((high_byte << 8) | ((name_bytes[dec_pos] + corr) & 0xFF))
+                    dec_pos += 1
+            else:
+                count = length + 2
+                for _ in range(count):
+                    if dec_pos >= name_len:
+                        break
+                    out.append(name_bytes[dec_pos])
+                    dec_pos += 1
+    return "".join(chr(c) for c in out if c != 0)
+
+
+def decode_rar4_name(raw, is_unicode=False):
+    if is_unicode and b"\0" in raw:
+        name_bytes, enc_bytes = raw.split(b"\0", 1)
+        try:
+            decoded = _decode_rar4_unicode(name_bytes, enc_bytes)
+            if decoded:
+                return decoded.replace("\\", "/")
+        except Exception:
+            pass
+    base = raw.split(b"\0")[0]
     try:
-        return raw.decode("utf-8").replace("\\", "/")
+        return base.decode("utf-8").replace("\\", "/")
     except UnicodeDecodeError:
-        return raw.decode("cp437", "replace").replace("\\", "/")
+        return base.decode("cp437", "replace").replace("\\", "/")
 
 
 # ---------------------------- RAR5 Quick Open ----------------------------
@@ -645,6 +947,7 @@ class _BufReader:
     """In-memory slice reader for a pre-fetched [base, base + len(buf)) gap group."""
     def __init__(self, base, buf, stop):
         self.base, self.buf, self.stop = base, buf, stop
+        self.size = base + len(buf)
 
     def check_stop(self):
         if self.stop.is_set():
@@ -655,21 +958,22 @@ class _BufReader:
         return b"" if rel < 0 or rel >= len(self.buf) else self.buf[rel:rel + n]
 
 
-def rar5_quick_open_scan(rd, qo_offset, info, entries, prog):
+def rar5_quick_open_scan(rd, qo_offset, info, entries, prog, base_off=0):
     """Fill `entries` from the Quick Open cache, then walk ONLY the byte ranges the cache doesn't cover.
     Returns True on success. On any doubt it returns False and the caller does a full header walk."""
     notes = info["notes"]
+    main_off = base_off + 8
 
     def fail(msg):
         notes.append(msg + " Falling back to a full header walk.")
         return False
 
     try:
-        main = rar5_header_at(rd, 8)
+        main = rar5_header_at(rd, main_off)
         if not main or main['htype'] != 1:
             return fail("Main archive header not readable.")
         rar5_main_info(main, info)
-        main_end = 8 + main['total'] + main['data_size']
+        main_end = main_off + main['total'] + main['data_size']
         if not (main_end <= qo_offset < rd.size):
             return fail("Quick Open offset points outside the archive.")
         qo = rar5_header_at(rd, qo_offset)
@@ -683,26 +987,68 @@ def rar5_quick_open_scan(rd, qo_offset, info, entries, prog):
         if data_size <= 0 or data_size > RAR_QO_MAX_BYTES or qo_end > rd.size:
             return fail("Quick Open size is implausible.")
 
-        chunks, got = [], 0
-        while got < data_size:
-            n = min(1 << 20, data_size - got)
-            piece = rd.read(data_off + got, n)
-            if len(piece) != n:
-                return fail("Quick Open data was cut short.")
-            chunks.append(piece)
-            got += n
-            prog.tick(got, 0, f"Downloading Quick Open index ({format_size(got)} / {format_size(data_size)})",
-                      percent=5 + 70 * got / data_size, force=True)
-        data = b"".join(chunks)
+        # Parallel download for large Quick Open indexes (> 1 MB)
+        if data_size <= 1 << 20:
+            data = rd._get(data_off, data_size)
+            rd.requests_count += 0  # already counted by rd._get
+            prog.tick(data_size, 0, f"Downloaded Quick Open index ({format_size(data_size)})",
+                      percent=75.0, force=True)
+        else:
+            part_sz = 1 << 20
+            offsets = list(range(0, data_size, part_sz))
+            buf_parts = [None] * len(offsets)
+            got = 0
+            qo_lock = threading.Lock()
+            qo_workers = min(6, len(offsets))
+            qo_pool = queue.Queue()
+            qo_readers = []
+            for _ in range(qo_workers):
+                wrd = RangeReader(rd.url, window=part_sz, timeout=rd.timeout, stop=rd.stop)
+                wrd.size = rd.size
+                qo_readers.append(wrd)
+                qo_pool.put(wrd)
 
-        # The record layout is not formally documented: accept whichever variant yields a valid header copy.
-        extra_vints = None
-        for ev in (0, 1):
+            def fetch_qo_part(idx_off):
+                idx, rel = idx_off
+                wrd = qo_pool.get()
+                req0, bytes0 = wrd.requests_count, wrd.bytes_read
+                try:
+                    ln = min(part_sz, data_size - rel)
+                    piece = wrd._get(data_off + rel, ln)
+                    return idx, piece
+                finally:
+                    with qo_lock:
+                        rd.requests_count += wrd.requests_count - req0
+                        rd.bytes_read += wrd.bytes_read - bytes0
+                    qo_pool.put(wrd)
+
             try:
-                recs, _ = _qo_records(data, qo_offset, ev, limit=1)
+                with ThreadPoolExecutor(max_workers=qo_workers) as ex:
+                    futs = [ex.submit(fetch_qo_part, (i, o)) for i, o in enumerate(offsets)]
+                    for fut in as_completed(futs):
+                        rd.check_stop()
+                        idx, piece = fut.result()
+                        buf_parts[idx] = piece
+                        got += len(piece)
+                        prog.tick(got, 0,
+                                  f"Downloading Quick Open index ({format_size(got)} / {format_size(data_size)})",
+                                  percent=5 + 70 * got / data_size)
+            finally:
+                for wr in qo_readers:
+                    wr.session.close()
+            if any(p is None for p in buf_parts):
+                return fail("Quick Open data was incomplete.")
+            data = b"".join(buf_parts)
+
+        # Standard WinRAR QO record layout has 1 extra data_size vint; test up to 5 records to avoid false positives.
+        extra_vints = None
+        for ev in (1, 0):
+            try:
+                recs, _ = _qo_records(data, qo_offset, ev, limit=5)
             except (IndexError, ValueError):
                 continue
-            if recs and 8 < recs[0][0] < qo_offset and _qo_header_ok(recs[0][1], strict=True):
+            if recs and all(main_off < r[0] < qo_offset and _qo_header_ok(r[1], strict=(i == 0))
+                            for i, r in enumerate(recs)):
                 extra_vints = ev
                 break
         if extra_vints is None:
@@ -711,12 +1057,12 @@ def rar5_quick_open_scan(rd, qo_offset, info, entries, prog):
         if not cached:
             return fail("Quick Open record was empty.")
 
-        spans, cached_entries, hdr_bad_crc = [(8, main_end), (qo_offset, qo_end)], [], 0
+        spans, cached_entries, hdr_bad_crc = [(main_off, main_end), (qo_offset, qo_end)], [], 0
         for hpos, hdr in cached:
-            if not (8 < hpos < qo_offset) or not _qo_header_ok(hdr):
+            if not (main_off < hpos < qo_offset) or not _qo_header_ok(hdr):
                 return fail("Quick Open holds a record that is not a header.")
             h = rar5_parse(hdr)
-            if h['htype'] == 1:                 # main header copy: already covered by its own span
+            if h['htype'] == 1:
                 continue
             hdr_bad_crc += 0 if h['crc_ok'] else 1
             spans.append((hpos, hpos + h['total'] + h['data_size']))
@@ -727,44 +1073,68 @@ def rar5_quick_open_scan(rd, qo_offset, info, entries, prog):
         if not cached_entries:
             return fail("Quick Open held no file headers.")
 
-        # Validate against the REAL archive bytes (first + last cached header).
+        # Validate up to 5 distributed headers (up to 128 bytes each) against the REAL archive bytes.
         ordered = sorted(cached, key=lambda t: t[0])
-        for hpos, hdr in (ordered[0], ordered[-1]):
-            live = rd.read(hpos, min(len(hdr), 32))
+        sample_idxs = sorted({0, len(ordered) // 4, len(ordered) // 2, (3 * len(ordered)) // 4, len(ordered) - 1})
+        for si in sample_idxs:
+            hpos, hdr = ordered[si]
+            live = rd.read(hpos, min(len(hdr), 128))
             if live != hdr[:len(live)]:
                 return fail("Quick Open cache did not match the archive bytes.")
 
-        # Walk every gap the cache does not cover, so the listing is complete by construction.
         spans.sort()
         for i in range(1, len(spans)):
             if spans[i][0] < spans[i - 1][1]:
                 return fail("Quick Open headers overlap.")
         entries.extend(cached_entries)
 
-        # Collect all uncached gaps (including the tail after the last span)
         gaps = [(spans[i - 1][1], spans[i][0]) for i in range(1, len(spans)) if spans[i][0] > spans[i - 1][1]]
         if spans[-1][1] < rd.size:
             gaps.append((spans[-1][1], rd.size))
 
         if gaps:
-            # Coalesce nearby small gaps (<= 32 KB apart, <= 256 KB total span) into single range reads
             groups = []
             for a, b in gaps:
                 if (groups and groups[-1][-1][1] + 32 * 1024 >= a
-                        and b - groups[-1][0][0] <= 256 * 1024):
+                        and b - groups[-1][0][0] <= 512 * 1024):
                     groups[-1].append((a, b))
                 else:
                     groups.append([(a, b)])
 
-            noop_prog = type("NoopProg", (), {"tick": lambda *a, **kw: None})()
             total_gap_bytes = sum(b - a for a, b in gaps)
             done_bytes = 0
             lock = threading.Lock()
-            workers = min(10, len(groups))
+            abort_ev = threading.Event()
+            workers = min(6, len(groups))
             rpool = queue.Queue()
             readers = []
+
+            class _GapStop:
+                def is_set(self):
+                    return rd.stop.is_set() or abort_ev.is_set()
+
+                def wait(self, t):
+                    deadline = time.time() + t
+                    while time.time() < deadline:
+                        if self.is_set():
+                            return True
+                        time.sleep(min(0.05, max(0.0, deadline - time.time())))
+                    return self.is_set()
+
+            gap_stop = _GapStop()
+
+            class _GapProg:
+                def tick(self, off, cnt, current="", percent=None, force=False):
+                    if force or time.time() - prog.last >= 0.15:
+                        with lock:
+                            total_cnt = len(entries) + cnt
+                            prog.tick(done_bytes, total_cnt, current,
+                                      percent=75 + 24 * min(1.0, done_bytes / max(1, total_gap_bytes)),
+                                      force=force)
+
+            gap_prog = _GapProg()
             for _ in range(workers):
-                wrd = RangeReader(rd.url, window=128 * 1024, timeout=rd.timeout, stop=rd.stop)
+                wrd = RangeReader(rd.url, window=128 * 1024, timeout=rd.timeout, stop=gap_stop)
                 wrd.size = rd.size
                 readers.append(wrd)
                 rpool.put(wrd)
@@ -775,17 +1145,17 @@ def rar5_quick_open_scan(rd, qo_offset, info, entries, prog):
                 local_entries, local_info = [], {"notes": []}
                 try:
                     g_start, g_end = grp[0][0], grp[-1][1]
-                    if g_end - g_start <= 256 * 1024:
+                    if g_end - g_start <= 512 * 1024:
                         buf = wrd._get(g_start, g_end - g_start)
-                        brd = _BufReader(g_start, buf, rd.stop)
+                        brd = _BufReader(g_start, buf, gap_stop)
                         for a, b in grp:
-                            pos = rar5_walk(brd, a, b, local_info, local_entries, noop_prog)
+                            pos = rar5_walk(brd, a, b, local_info, local_entries, gap_prog)
                             if local_info.get("walk_failed") or pos != b:
                                 return None, local_info, a
                     else:
                         for a, b in grp:
                             wrd.limit = b
-                            pos = rar5_walk(wrd, a, b, local_info, local_entries, noop_prog)
+                            pos = rar5_walk(wrd, a, b, local_info, local_entries, gap_prog)
                             wrd.limit = None
                             if local_info.get("walk_failed") or pos != b:
                                 return None, local_info, a
@@ -801,27 +1171,35 @@ def rar5_quick_open_scan(rd, qo_offset, info, entries, prog):
                     futs = {ex.submit(walk_group, g): sum(b - a for a, b in g) for g in groups}
                     for fut in as_completed(futs):
                         rd.check_stop()
-                        res_entries, linfo, bad_off = fut.result()
+                        try:
+                            res_entries, linfo, bad_off = fut.result()
+                        except ScanStopped:
+                            if rd.stop.is_set():
+                                raise
+                            continue
                         if res_entries is None:
+                            abort_ev.set()
                             for f in futs:
                                 f.cancel()
                             if linfo.get("enc_headers"):
                                 info["enc_headers"] = True
                             del entries[:]
                             return fail(f"Could not walk an uncached gap at offset {bad_off}.")
-                        entries.extend(res_entries)
-                        info["bad_crc"] = info.get("bad_crc", 0) + linfo.get("bad_crc", 0)
-                        info["notes"].extend(linfo["notes"])
-                        if "volume" in linfo:
-                            info["volume"] = linfo["volume"]
-                        if "solid" in linfo:
-                            info["solid"] = linfo["solid"]
-                        done_bytes += futs[fut]
-                        pct = 75 + 24 * (done_bytes / max(1, total_gap_bytes))
-                        prog.tick(done_bytes, len(entries),
-                                  res_entries[-1]["name"] if res_entries else "",
-                                  percent=pct)
+                        with lock:
+                            entries.extend(res_entries)
+                            info["bad_crc"] = info.get("bad_crc", 0) + linfo.get("bad_crc", 0)
+                            info["notes"].extend(linfo["notes"])
+                            if "volume" in linfo:
+                                info["volume"] = linfo["volume"]
+                            if "solid" in linfo:
+                                info["solid"] = linfo["solid"]
+                            done_bytes += futs[fut]
+                            pct = 75 + 24 * (done_bytes / max(1, total_gap_bytes))
+                            prog.tick(done_bytes, len(entries),
+                                      res_entries[-1]["name"] if res_entries else "",
+                                      percent=pct)
             finally:
+                abort_ev.set()
                 for r in readers:
                     r.session.close()
 
@@ -834,7 +1212,7 @@ def rar5_quick_open_scan(rd, qo_offset, info, entries, prog):
         return True
     except ScanStopped:
         raise
-    except (IndexError, struct.error, ValueError) as e:
+    except (IndexError, struct.error, ValueError, OSError) as e:
         del entries[:]
         return fail(f"Quick Open failed ({e}).")
 
@@ -842,13 +1220,16 @@ def rar5_quick_open_scan(rd, qo_offset, info, entries, prog):
 def scan_rar(rd, info, entries, emit, use_quick_open=True):
     """Full RAR scan: Quick Open fast path for RAR5, otherwise a sequential header walk."""
     prog = Progress(rd, emit)
+    base_off = info.get("base_off", 0)
     if info["fmt"] == "RAR5":
         done = False
         if use_quick_open:
-            qo_offset = detect_rar5_quick_open(rd.read(0, min(4096, rd.size)))
+            hdr_sample = rd.read(base_off, min(4096, rd.size - base_off))
+            qo_offset = detect_rar5_quick_open(hdr_sample, base_off=0)
             if qo_offset:
+                qo_offset += base_off
                 emit({"type": "qo_found", "offset": qo_offset})
-                done = rar5_quick_open_scan(rd, qo_offset, info, entries, prog)
+                done = rar5_quick_open_scan(rd, qo_offset, info, entries, prog, base_off=base_off)
                 info["quick_open"] = done
                 if not done:
                     del entries[:]
@@ -859,9 +1240,9 @@ def scan_rar(rd, info, entries, emit, use_quick_open=True):
         else:
             info["notes"].append("Quick Open skipped on request; walked every header.")
         if not done:
-            rar5_walk(rd, len(RAR5_SIG), rd.size, info, entries, prog)
+            rar5_walk(rd, base_off + len(RAR5_SIG), rd.size, info, entries, prog)
     else:
-        rar4_walk(rd, info, entries, prog)
+        rar4_walk(rd, info, entries, prog, base_off=base_off)
     if info.get("bad_crc"):
         info["notes"].append(f"{info['bad_crc']} header(s) failed the CRC check (damaged archive or unusual headers).")
     if info.get("volume") or any(e["prev"] or e["next"] for e in entries):
@@ -871,7 +1252,7 @@ def scan_rar(rd, info, entries, emit, use_quick_open=True):
         info["notes"].append("Solid archive: listing works, but unpacking one file needs all earlier data.")
 
 
-def populate_rar_cache(url, entries, info, is_partial=False):
+def populate_rar_cache(url, entries, info, is_partial=False, archive_size=None):
     """Converts scanned RAR entries into the virtual filesystem tree and flat file list."""
     tree = {"": {"file_ids": [], "subfolders": set()}}
     flat_files = []
@@ -919,10 +1300,15 @@ def populate_rar_cache(url, entries, info, is_partial=False):
             'comp_size_str': format_size(comp_size),
             'ratio': f"{ratio}%",
             'ratio_num': ratio,
-            'crc32': f"0x{crc:08X}" if crc is not None else "n/a",
+            'crc32': f"0x{crc:08X}" if crc is not None else (f"BLAKE2sp:{entry['blake2sp'][:12]}…" if entry.get('blake2sp') else "n/a"),
             'crc_int': crc,
+            'blake2sp': entry.get('blake2sp'),
             'encrypted': bool(entry.get('enc', False)),
-            'method': STORED_LABEL if entry['method'] == 0 else f"RAR (m{entry['method']})",
+            'redirect': bool(entry.get('redirect', False)),
+            'method': (STORED_LABEL if entry['method'] == 0
+                       else f"RAR{'7' if entry.get('comp_ver') == 1 else ''} (m{entry['method']}"
+                            + (f", dict {format_size((128 * 1024) << entry['dict_exp'])}" if entry.get('dict_exp') else "")
+                            + ")"),
             'stored': entry['method'] == 0,
             'date': entry.get('date', 'N/A'),
             'category': infer_category(ext),
@@ -961,7 +1347,8 @@ def populate_rar_cache(url, entries, info, is_partial=False):
             'flat_files': flat_files,
             'archive_stats': archive_stats,
             'timestamp': time.time(),
-            'archive_type': 'rar'
+            'archive_type': 'rar',
+            'file_size': archive_size,
         }
 
 
@@ -969,15 +1356,24 @@ def rar_scan_worker(url, scan_id, q, stop, use_quick_open):
     """Runs one scan on a background thread and talks to the SSE generator through a queue."""
     emit = q.put
     info = {"fmt": "RAR", "solid": False, "volume": False, "enc_headers": False,
-            "quick_open": False, "notes": []}
+            "quick_open": False, "base_off": 0, "notes": []}
     entries = []
+    rd = None
     try:
+        _validate_public_url(url)
         rd = RangeReader(url, stop=stop)
         total_size = rd.probe()
         magic = rd.read(0, 16)
-        info["fmt"] = "RAR5" if magic.startswith(RAR5_SIG) else ("RAR4" if magic.startswith(RAR4_SIG) else "RAR")
-        if info["fmt"] == "RAR":
+        fmt, base_off = find_rar_signature_offset(magic, allow_sfx=False)
+        if not fmt and magic.startswith(b"MZ"):
+            sfx_head = rd._get(0, min(1024 * 1024, total_size))
+            fmt, base_off = find_rar_signature_offset(sfx_head, allow_sfx=True)
+            if fmt:
+                info["notes"].append(f"Self-extracting (SFX) archive detected (payload starts at {format_size(base_off)}).")
+        if not fmt:
             raise ValueError("Not a RAR archive (bad signature). Use the .rar / .part1.rar link, not a landing page.")
+        info["fmt"] = fmt
+        info["base_off"] = base_off
         emit({"type": "init", "fmt": info["fmt"], "size": total_size, "size_str": format_size(total_size)})
 
         try:
@@ -992,7 +1388,7 @@ def rar_scan_worker(url, scan_id, q, stop, use_quick_open):
         if not entries:
             raise ValueError("No entries were found" + (" before the scan was stopped." if stopped else "."))
 
-        populate_rar_cache(url, entries, info, is_partial=stopped)
+        populate_rar_cache(url, entries, info, is_partial=stopped, archive_size=total_size)
         if not stopped:
             Progress(rd, emit).tick(rd.size, len(entries), "Done", percent=100.0, force=True)
         emit({"type": "stopped" if stopped else "complete", "count": len(entries)})
@@ -1002,6 +1398,11 @@ def rar_scan_worker(url, scan_id, q, stop, use_quick_open):
         print(f"[rar-scan] {type(e).__name__}: {e}")
         emit({"type": "error", "message": str(e)})
     finally:
+        if rd is not None:
+            try:
+                rd.session.close()
+            except Exception:
+                pass
         q.put(None)
 
 
@@ -1010,29 +1411,81 @@ def rar_entry_blocker(f_obj):
     """Reason an entry's DATA can't be read from this single URL, or None."""
     if f_obj.get('encrypted'):
         return "File is password protected"
+    if f_obj.get('redirect'):
+        return "This entry is a symlink/hardlink redirection inside the RAR archive."
     if f_obj.get('prev') or f_obj.get('next'):
         return "This entry is split across RAR volumes; its data is not contiguous in this one file."
     return None
 
 
 _EXTRACTOR_CACHE = {}
+_SLICE_CACHE = {}        # (url, fetch_start, use_wrapper) -> {'path': str, 'end': int, 'size': int, 'ts': float, 'refs': int}
+_SLICE_CACHE_LOCK = threading.Lock()
+
+
+def _cleanup_slice_cache():
+    with _SLICE_CACHE_LOCK:
+        for ent in list(_SLICE_CACHE.values()):
+            try:
+                if os.path.exists(ent['path']):
+                    os.remove(ent['path'])
+            except Exception:
+                pass
+        _SLICE_CACHE.clear()
+
+
+atexit.register(_cleanup_slice_cache)
+
+
+def _7z_supports_rar5(path):
+    try:
+        out = subprocess.run([path, "i"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, timeout=8)
+        txt = (out.stdout + out.stderr).decode('utf-8', errors='ignore').lower()
+        return 'rar5' in txt or (' rar ' in txt) or ('rar' in txt and 'format' in txt)
+    except Exception:
+        return False
+
+
+def find_rar_extractors():
+    """Return ordered list of working (kind, path) extractors that actually support RAR/RAR5."""
+    if 'tools' in _EXTRACTOR_CACHE:
+        return _EXTRACTOR_CACHE['tools']
+    seen = set()
+    candidates = [os.environ.get("RAR_EXTRACTOR", "")]
+    candidates += [shutil.which(n) or "" for n in ("unrar", "7zz", "7z")]
+    candidates += [r"C:\Program Files\WinRAR\UnRAR.exe",
+                   r"C:\Program Files\7-Zip\7z.exe",
+                   r"C:\Program Files (x86)\7-Zip\7z.exe"]
+    tools = []
+    for c in candidates:
+        if not c or not os.path.exists(c):
+            continue
+        rp = os.path.realpath(c)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        kind = "unrar" if "unrar" in os.path.basename(c).lower() else "7z"
+        if kind == "7z" and not _7z_supports_rar5(c):
+            continue
+        tools.append((kind, c))
+    _EXTRACTOR_CACHE['tools'] = tools
+    return tools
 
 
 def find_rar_extractor():
-    """Returns (kind, path) for an external tool that can read RAR, or None. Override with RAR_EXTRACTOR env var."""
-    if 'tool' in _EXTRACTOR_CACHE:
-        return _EXTRACTOR_CACHE['tool']
-    candidates = [os.environ.get("RAR_EXTRACTOR", "")]
-    candidates += [shutil.which(n) or "" for n in ("7zz", "7z", "unrar")]
-    candidates += [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe",
-                   r"C:\Program Files\WinRAR\UnRAR.exe"]
-    tool = None
-    for c in candidates:
-        if c and os.path.exists(c):
-            tool = ("unrar" if "unrar" in os.path.basename(c).lower() else "7z", c)
-            break
-    _EXTRACTOR_CACHE['tool'] = tool
-    return tool
+    tools = find_rar_extractors()
+    return tools[0] if tools else None
+
+
+def _build_extractor_cmd(tool, tmp_path, filename):
+    kind, path = tool
+    target = filename.replace('/', os.sep)
+    if kind == "7z":
+        # -spd disables wildcard matching (*, ?, [, ]); -- stops switch parsing for names starting with '-'
+        return [path, "x", "-so", "-y", "-bd", "-p-", "-spd", "--", tmp_path, target]
+    # unrar: -@ disables @listfile interpretation; -- stops switch parsing
+    return [path, "p", "-inul", "-y", "-p-", "-@", "--", tmp_path, target]
 
 
 def _rar_slice_wrappers(fmt, is_solid):
@@ -1059,7 +1512,7 @@ def _find_slice_start(url, f_obj):
     with ZIP_CACHE_LOCK:
         cached = ZIP_CACHE.get(url)
         files = list(cached['flat_files']) if cached else []
-    for i in range(f_obj['id'], -1, -1):
+    for i in range(min(f_obj['id'], len(files) - 1), -1, -1):
         cand = files[i]
         if cand.get('prev') or cand.get('next') or cand.get('encrypted'):
             break
@@ -1068,77 +1521,252 @@ def _find_slice_start(url, f_obj):
     return 0, True
 
 
-def extract_rar_entry_bytes(url, f_obj, filename):
-    """Fetch only the solid block containing this entry, unpack it, and verify CRC32."""
+def _evict_slice_cache_locked(needed_bytes=0):
+    total = sum(e['size'] for e in _SLICE_CACHE.values())
+    while total + needed_bytes > RAR_SLICE_CACHE_MAX_BYTES and _SLICE_CACHE:
+        evictable = [(k, v) for k, v in _SLICE_CACHE.items() if v['refs'] == 0]
+        if not evictable:
+            break
+        k, v = min(evictable, key=lambda kv: kv[1]['ts'])
+        _SLICE_CACHE.pop(k, None)
+        total -= v['size']
+        try:
+            if os.path.exists(v['path']):
+                os.remove(v['path'])
+        except Exception:
+            pass
+
+
+def _download_rar_slice_to_file(url, fetch_start, target_end, head_wrap, tail_wrap):
+    """Download [fetch_start, target_end) cleanly (parallelized for slices > 2 MB) into a temp .rar file."""
+    length = target_end - fetch_start
+    tmp = tempfile.NamedTemporaryFile(suffix=".rar", dir=RAR_TMP_DIR, delete=False)
+    tmp_path = tmp.name
+    try:
+        if head_wrap:
+            tmp.write(head_wrap)
+        head_len = len(head_wrap)
+        if length <= 2 * 1024 * 1024:
+            if length > 0:
+                data = _fetch_range_retry(url, fetch_start, length)
+                tmp.write(data)
+        else:
+            # Pre-allocate file size then write parallel 2 MB chunks at exact offsets
+            tmp.seek(head_len + length - 1)
+            tmp.write(b"\0")
+            tmp.flush()
+            part_sz = 2 * 1024 * 1024
+            offsets = list(range(0, length, part_sz))
+            write_lock = threading.Lock()
+
+            def dl_part(rel):
+                ln = min(part_sz, length - rel)
+                chunk = _fetch_range_retry(url, fetch_start + rel, ln)
+                with write_lock:
+                    tmp.seek(head_len + rel)
+                    tmp.write(chunk)
+
+            with ThreadPoolExecutor(max_workers=min(4, len(offsets))) as ex:
+                futs = [ex.submit(dl_part, o) for o in offsets]
+                for fut in as_completed(futs):
+                    fut.result()
+        if tail_wrap:
+            tmp.seek(head_len + length)
+            tmp.write(tail_wrap)
+        tmp.flush()
+        tmp.close()
+        return tmp_path, head_len + length + len(tail_wrap)
+    except Exception:
+        try:
+            tmp.close()
+        except Exception:
+            pass
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
+
+
+def _acquire_rar_slice(url, fetch_start, target_end, fmt, is_solid_blk, use_wrapper, allow_cache=True):
+    """Return (path, is_cached_entry, cache_key). Release with _release_rar_slice()."""
+    key = (url, fetch_start, bool(use_wrapper))
+    if allow_cache:
+        with _SLICE_CACHE_LOCK:
+            ent = _SLICE_CACHE.get(key)
+            if ent and ent['end'] >= target_end and os.path.exists(ent['path']):
+                ent['refs'] += 1
+                ent['ts'] = time.time()
+                return ent['path'], True, key
+
+    head_wrap, tail_wrap = _rar_slice_wrappers(fmt, is_solid_blk) if use_wrapper else (b"", b"")
+    tmp_path, total_sz = _download_rar_slice_to_file(url, fetch_start, target_end, head_wrap, tail_wrap)
+
+    if allow_cache and total_sz <= RAR_SLICE_CACHE_MAX_BYTES:
+        with _SLICE_CACHE_LOCK:
+            old = _SLICE_CACHE.get(key)
+            if old and old['refs'] == 0:
+                try:
+                    if os.path.exists(old['path']):
+                        os.remove(old['path'])
+                except Exception:
+                    pass
+                _SLICE_CACHE.pop(key, None)
+            _evict_slice_cache_locked(total_sz)
+            _SLICE_CACHE[key] = {'path': tmp_path, 'end': target_end, 'size': total_sz,
+                                 'ts': time.time(), 'refs': 1}
+        return tmp_path, True, key
+    return tmp_path, False, None
+
+
+def _release_rar_slice(path, is_cached, key):
+    if is_cached and key is not None:
+        with _SLICE_CACHE_LOCK:
+            ent = _SLICE_CACHE.get(key)
+            if ent:
+                ent['refs'] = max(0, ent['refs'] - 1)
+                ent['ts'] = time.time()
+    else:
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
+
+
+def _stream_from_slice_file(tool, tmp_path, f_obj, filename, result=None):
+    cmd = _build_extractor_cmd(tool, tmp_path, filename)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err_buf = []
+
+    def _drain_stderr():
+        try:
+            err_buf.append(proc.stderr.read())
+        except Exception:
+            pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+    sent = 0
+    crc = 0
+    try:
+        while True:
+            chunk = proc.stdout.read(256 * 1024)
+            if not chunk:
+                break
+            sent += len(chunk)
+            crc = zlib.crc32(chunk, crc)
+            yield chunk
+        proc.wait(timeout=RAR_EXTRACT_TIMEOUT)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        err_thread.join(timeout=2)
+        try:
+            proc.stderr.close()
+        except Exception:
+            pass
+
+    if proc.returncode != 0 and (sent == 0 or sent != f_obj['size']):
+        err_txt = b"".join(err_buf).decode('utf-8', errors='ignore').strip()
+        raise RuntimeError(err_txt or f"Extractor exited with code {proc.returncode}")
+    if sent == 0 and f_obj['size'] > 0:
+        err_txt = b"".join(err_buf).decode('utf-8', errors='ignore').strip()
+        raise RuntimeError(err_txt or "Extraction produced no data")
+    crc &= 0xFFFFFFFF
+    exp = f_obj.get('crc_int')
+    if exp is not None:
+        if crc != exp:
+            raise RuntimeError("Extracted bytes failed the CRC32 check (truncated or damaged stream).")
+    elif sent != f_obj['size']:
+        raise RuntimeError("Extracted size does not match header size, and the entry has no CRC32 to verify.")
+    if result is not None:
+        result['crc'] = crc
+
+
+def stream_rar_extracted_entry(url, f_obj, filename, result=None):
+    """Fetch the needed RAR slice (cached & parallelized), stream-extract via 7z/unrar, and verify integrity."""
     block = rar_entry_blocker(f_obj)
     if block:
         raise RuntimeError(block)
-    tool = find_rar_extractor()
-    if not tool:
-        raise RuntimeError("No RAR-capable extractor found. Install 7zz/7z (with RAR5 support) or unrar, "
+    tools = find_rar_extractors()
+    if not tools:
+        raise RuntimeError("No RAR-capable extractor found. Install unrar or 7zz/7z (with RAR5 support), "
                            "or set the RAR_EXTRACTOR environment variable.")
 
     with ZIP_CACHE_LOCK:
-        fmt = (ZIP_CACHE.get(url) or {}).get('archive_stats', {}).get('archive_format', 'RAR5')
+        cached = ZIP_CACHE.get(url) or {}
+        fmt = cached.get('archive_stats', {}).get('archive_format', 'RAR5')
+        arch_size = cached.get('file_size')
 
     slice_start, is_solid_blk = _find_slice_start(url, f_obj)
-    use_wrapper = slice_start > 64
-    fetch_start = slice_start if use_wrapper else 0
-    target_end = f_obj['offset'] + f_obj['comp_size'] + 8192
-    span = target_end - fetch_start
+    raw_end = f_obj['offset'] + f_obj['comp_size'] + 4096
+    target_end = min(raw_end, arch_size) if arch_size else raw_end
 
-    if span > RAR_EXTRACT_MAX_BYTES:
-        raise ValueError(
-            f"Entry sits {format_size(span)} deep inside a solid block "
-            f"(offset: {format_size(f_obj['offset'])}, unpack limit: {format_size(RAR_EXTRACT_MAX_BYTES)})."
+    # Try minimal slice first; if wrapper extraction fails on a solid block, retry from offset 0
+    attempts = [(slice_start if slice_start > 64 else 0, slice_start > 64)]
+    if slice_start > 64 and is_solid_blk:
+        attempts.append((0, False))
+
+    last_err = None
+    for fetch_start, use_wrapper in attempts:
+        span = target_end - fetch_start
+        if span > RAR_EXTRACT_MAX_BYTES:
+            label = "solid block" if is_solid_blk else "compressed entry"
+            last_err = ValueError(
+                f"This {label} needs {format_size(span)} fetched to unpack "
+                f"(limit: {format_size(RAR_EXTRACT_MAX_BYTES)}, set RAR_EXTRACT_MAX_BYTES to raise)."
+            )
+            continue
+
+        tmp_path, is_cached, key = _acquire_rar_slice(
+            url, fetch_start, target_end, fmt, is_solid_blk, use_wrapper,
+            allow_cache=(span <= RAR_SLICE_CACHE_MAX_BYTES)
         )
+        try:
+            for tool in tools:
+                emitted_any = False
+                try:
+                    for chunk in _stream_from_slice_file(tool, tmp_path, f_obj, filename, result=result):
+                        emitted_any = True
+                        yield chunk
+                    return
+                except Exception as e:
+                    last_err = e
+                    if emitted_any:
+                        # Cannot seamlessly switch extractors/slices once bytes were yielded to client
+                        raise
+            # If we reach here, no bytes were yielded yet: try next attempt (e.g. offset 0)
+        finally:
+            _release_rar_slice(tmp_path, is_cached, key)
 
-    headers = dict(DEFAULT_HEADERS, Range=f"bytes={fetch_start}-{target_end}")
-    headers["Accept-Encoding"] = "identity"
-    tmp_path = None
-    try:
-        head_wrap, tail_wrap = _rar_slice_wrappers(fmt, is_solid_blk) if use_wrapper else (b"", b"")
-        with tempfile.NamedTemporaryFile(suffix=".rar", delete=False) as tmp:
-            tmp_path = tmp.name
-            if head_wrap:
-                tmp.write(head_wrap)
-            with requests.get(url, headers=headers, stream=True, timeout=(10, 45)) as r:
-                if r.status_code not in (200, 206):
-                    raise IOError(f"HTTP {r.status_code} fetching archive slice")
-                written = 0
-                for chunk in r.iter_content(256 * 1024):
-                    tmp.write(chunk)
-                    written += len(chunk)
-                    if written > span:
-                        break
-            if tail_wrap:
-                tmp.write(tail_wrap)
+    if last_err:
+        raise last_err
+    raise RuntimeError("RAR extraction failed.")
 
-        kind, path = tool
-        target = filename.replace('/', os.sep)
-        if kind == "7z":
-            cmd = [path, "x", "-so", "-y", "-bd", "-p-", tmp_path, target]
-        else:
-            cmd = [path, "p", "-inul", "-y", "-p-", tmp_path, target]
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=RAR_EXTRACT_TIMEOUT)
-        data = proc.stdout
-        if not data and f_obj['size'] > 0:
-            raise RuntimeError(proc.stderr.decode('utf-8', errors='ignore').strip() or "Extraction produced no data")
 
-        exp = f_obj.get('crc_int')
-        if exp is not None:
-            if (zlib.crc32(data) & 0xFFFFFFFF) != exp:
-                raise RuntimeError("Extracted bytes failed the CRC32 check (truncated or damaged solid stream).")
-        elif len(data) != f_obj['size']:
-            raise RuntimeError("Extracted size does not match the header size, and the entry has no CRC to verify.")
-        return data
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
+def extract_rar_entry_bytes(url, f_obj, filename, max_bytes=None):
+    """Extract a RAR entry into memory (optionally truncated to max_bytes for previews)."""
+    chunks = []
+    collected = 0
+    for chunk in stream_rar_extracted_entry(url, f_obj, filename):
+        if max_bytes is None:
+            chunks.append(chunk)
+        elif collected < max_bytes:
+            take = chunk[:max_bytes - collected]
+            chunks.append(take)
+            collected += len(take)
+        # Continue consuming remaining chunks so CRC32 verification completes
+    return b"".join(chunks)
 
 
 # ======================================================================
@@ -1159,8 +1787,9 @@ HTML_TEMPLATE = r"""
     <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism-tomorrow.min.css" rel="stylesheet" />
     <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>
-    <!-- Marked.js for Markdown Preview -->
+    <!-- Marked.js + DOMPurify for Safe Markdown Preview -->
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
     <style>
         ::-webkit-scrollbar { width: 6px; height: 6px; }
         ::-webkit-scrollbar-track { background: transparent; }
@@ -1719,7 +2348,7 @@ HTML_TEMPLATE = r"""
                         </div>
                         <div class="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
                             <span class="font-bold text-slate-900 block">Compressed &amp; Solid Entries</span>
-                            <p class="text-slate-600">Can be previewed (not downloaded) when a RAR-capable tool (7zz, 7z or unrar) is installed on the server. Output is only shown if it matches the CRC32 from the header. The <strong>Hex View</strong> tab shows raw packed bytes.</p>
+                            <p class="text-slate-600">Can be both <strong>previewed and downloaded</strong> (including inside folders/batches) when a RAR-capable tool (unrar, 7zz, or 7z with RAR5 support) is installed on the server. Slices are fetched in parallel, cached briefly for solid blocks, and verified with CRC32. The <strong>Hex View</strong> tab shows raw packed bytes.</p>
                         </div>
                     </div>
                 </div>
@@ -1797,6 +2426,7 @@ HTML_TEMPLATE = r"""
     let searchDebounce = null;
     let isHashUpdating = false;
     let rarEventSource = null;
+    let listAbortController = null;
 
     window.addEventListener('DOMContentLoaded', () => {
         parseHashState();
@@ -1903,7 +2533,9 @@ HTML_TEMPLATE = r"""
                 limit: state.limit
             });
 
-            const res = await fetch(`/api/list?${queryParams.toString()}`, { cache: 'no-store' });
+            if (listAbortController) listAbortController.abort();
+            listAbortController = new AbortController();
+            const res = await fetch(`/api/list?${queryParams.toString()}`, { cache: 'no-store', signal: listAbortController.signal });
             let data = {};
             const contentType = res.headers.get("content-type") || "";
 
@@ -1973,6 +2605,7 @@ HTML_TEMPLATE = r"""
             updateSortIcons();
 
         } catch (err) {
+            if (err && err.name === 'AbortError') return;
             loading.classList.add('hidden');
             rarContainer.classList.add('hidden');
             if (isInitial) workspace.classList.add('hidden');
@@ -2131,8 +2764,9 @@ HTML_TEMPLATE = r"""
         }
     }
 
-    function copyFolderLink(folderPath, event) {
+    function copyFolderLinkFromBtn(btn, event) {
         if (event) event.stopPropagation();
+        const folderPath = btn.getAttribute('data-folder') || '';
         const link = window.location.origin + `/download_folder?url=${encodeURIComponent(state.url)}&folder=${encodeURIComponent(folderPath)}`;
         copyToClipboard(link, () => alert("Direct folder download link copied to clipboard!"));
     }
@@ -2190,9 +2824,9 @@ HTML_TEMPLATE = r"""
         }
     }
 
-    // A RAR entry whose bytes can't be read from this single URL (compressed, split, or encrypted)
+    // A RAR entry whose bytes can't be read from this single URL (split, encrypted, or symlink/redirect)
     function rarNoDownload(file) {
-        return file.archive_type === 'rar' && (!file.stored || file.prev || file.next || file.encrypted);
+        return file.archive_type === 'rar' && (file.prev || file.next || file.encrypted || file.redirect);
     }
 
     function renderTable(data) {
@@ -2247,7 +2881,7 @@ HTML_TEMPLATE = r"""
                 <td class="py-2.5 px-4 text-slate-400 text-xs hidden lg:table-cell">-</td>
                 <td class="py-2.5 px-4 text-right whitespace-nowrap">
                     <div class="flex items-center justify-end gap-1.5">
-                        <button onclick="copyFolderLink('${escapeHtml(folder.path)}', event)" 
+                        <button data-folder="${escapeHtml(folder.path)}" onclick="copyFolderLinkFromBtn(this, event)" 
                                 class="p-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg transition" 
                                 title="Copy Direct External Link">
                             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -2303,7 +2937,7 @@ HTML_TEMPLATE = r"""
                         </button>
                         <a href="/download?url=${encodeURIComponent(state.url)}&filename=${encodeURIComponent(file.name)}" 
                            ${noData ? 'aria-disabled="true" tabindex="-1"' : ''}
-                           class="p-1 bg-slate-100 hover:bg-indigo-600 hover:text-white text-slate-600 rounded-lg transition ${noData ? 'opacity-30 pointer-events-none' : ''}" title="${noData ? 'Not downloadable from a RAR (compressed, split or encrypted)' : 'Download'}">
+                           class="p-1 bg-slate-100 hover:bg-indigo-600 hover:text-white text-slate-600 rounded-lg transition ${noData ? 'opacity-30 pointer-events-none' : ''}" title="${noData ? 'Not downloadable (split, encrypted, or link)' : 'Download'}">
                             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"></path>
                             </svg>
@@ -2329,7 +2963,7 @@ HTML_TEMPLATE = r"""
         const start = total === 0 ? 0 : (page - 1) * state.limit + 1;
         const end = Math.min(page * state.limit, total);
 
-        info.textContent = `Showing ${start.toLocaleString()} - ${end.toLocaleString()} of ${total.toLocaleString()} items`;
+        info.textContent = `Showing ${start.toLocaleString()} - ${end.toLocaleString()} of ${total.toLocaleString()} items (Page ${page} / ${totalPages})`;
 
         if (totalPages <= 1) return;
 
@@ -2341,6 +2975,11 @@ HTML_TEMPLATE = r"""
         prevBtn.disabled = page <= 1;
         prevBtn.onclick = () => { if (page > 1) { state.page--; syncHashState(); fetchExplorerData(); } };
         fragment.appendChild(prevBtn);
+
+        const pageBadge = document.createElement('span');
+        pageBadge.className = "px-2 py-1 text-xs font-semibold text-slate-500";
+        pageBadge.textContent = `${page} / ${totalPages}`;
+        fragment.appendChild(pageBadge);
 
         const nextBtn = document.createElement('button');
         nextBtn.className = `px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-semibold ${page < totalPages ? 'hover:bg-slate-50 text-slate-700' : 'text-slate-300 cursor-not-allowed'}`;
@@ -2449,11 +3088,19 @@ HTML_TEMPLATE = r"""
 
     function toggleSelectAll(masterCheckbox) {
         const checkboxes = document.querySelectorAll('.file-checkbox');
-        checkboxes.forEach(cb => {
+        checkboxes.forEach((cb, i) => {
             if (cb.disabled) return;
             cb.checked = masterCheckbox.checked;
-            cb.dispatchEvent(new Event('change'));
+            const file = currentRenderedFiles[i];
+            if (!file) return;
+            if (masterCheckbox.checked) {
+                state.selectedFiles.set(file.name, file);
+            } else {
+                state.selectedFiles.delete(file.name);
+            }
         });
+        updateBatchToolbar();
+        updateSelectAllState();
     }
 
     function updateSelectAllState() {
@@ -2485,8 +3132,12 @@ HTML_TEMPLATE = r"""
     }
 
     function getBatchDownloadUrl() {
-        const fileNames = Array.from(state.selectedFiles.values()).map(f => f.name);
-        return window.location.origin + `/download_batch?url=${encodeURIComponent(state.url)}&files=${encodeURIComponent(fileNames.join(','))}`;
+        const params = new URLSearchParams();
+        params.set('url', state.url);
+        for (const f of state.selectedFiles.values()) {
+            params.append('file', f.name);
+        }
+        return window.location.origin + `/download_batch?${params.toString()}`;
     }
 
     function downloadSelectedZip() {
@@ -2589,18 +3240,26 @@ HTML_TEMPLATE = r"""
 
         document.getElementById('modalFilename').textContent = file.filename_only;
         document.getElementById('modalPath').textContent = file.name;
+        const mdBtn = document.getElementById('mdToggleBtn');
+        if (mdBtn) mdBtn.textContent = "View Formatted";
+        const mdRendered = document.getElementById('markdownRendered');
+        if (mdRendered) { mdRendered.innerHTML = ""; mdRendered.classList.add('hidden'); }
+
         const dlBtn = document.getElementById('modalDownloadBtn');
+        const copyLinkBtn = document.querySelector('#inspectorModal button[onclick="copyDirectLink()"]');
 
         if (rarNoDownload(file)) {
             dlBtn.removeAttribute('href');
             dlBtn.classList.add('opacity-40', 'pointer-events-none', 'bg-slate-400');
             dlBtn.classList.remove('bg-indigo-600', 'hover:bg-indigo-700');
-            dlBtn.title = "This RAR entry is compressed, split across volumes, or encrypted, so it cannot be downloaded from the remote file.";
+            dlBtn.title = "This RAR entry is split across volumes, encrypted, or a link, so it cannot be downloaded.";
+            if (copyLinkBtn) { copyLinkBtn.disabled = true; copyLinkBtn.classList.add('opacity-40', 'pointer-events-none'); }
         } else {
             dlBtn.href = `/download?url=${encodeURIComponent(state.url)}&filename=${encodeURIComponent(file.name)}`;
             dlBtn.classList.remove('opacity-40', 'pointer-events-none', 'bg-slate-400');
             dlBtn.classList.add('bg-indigo-600', 'hover:bg-indigo-700');
             dlBtn.title = "Download file";
+            if (copyLinkBtn) { copyLinkBtn.disabled = false; copyLinkBtn.classList.remove('opacity-40', 'pointer-events-none'); }
         }
 
         document.getElementById('metaSize').textContent = file.size_str;
@@ -2657,8 +3316,35 @@ HTML_TEMPLATE = r"""
         }
     }
 
+    function getFileExt(name) {
+        const base = (name || '').split('/').pop();
+        const idx = base.lastIndexOf('.');
+        return idx > 0 ? base.slice(idx).toLowerCase() : '';
+    }
+
+    function parseCsvRows(text) {
+        const rows = [];
+        let row = [], cur = '', inQuotes = false;
+        for (let i = 0; i < text.length; i++) {
+            const ch = text[i];
+            if (inQuotes) {
+                if (ch === '"' && text[i + 1] === '"') { cur += '"'; i++; }
+                else if (ch === '"') { inQuotes = false; }
+                else { cur += ch; }
+            } else {
+                if (ch === '"') { inQuotes = true; }
+                else if (ch === ',') { row.push(cur); cur = ''; }
+                else if (ch === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; }
+                else if (ch === '\r') { /* skip */ }
+                else { cur += ch; }
+            }
+        }
+        if (cur.length || row.length) { row.push(cur); rows.push(row); }
+        return rows;
+    }
+
     async function loadPreviewContent(file) {
-        const ext = '.' + file.name.split('.').pop().toLowerCase();
+        const ext = getFileExt(file.name);
         const rawUrl = `/api/raw?url=${encodeURIComponent(state.url)}&filename=${encodeURIComponent(file.name)}`;
         const loader = document.getElementById('previewLoader');
 
@@ -2673,11 +3359,15 @@ HTML_TEMPLATE = r"""
 
         // 2. RAR entries whose data cannot be read from this one URL
         const isRar = file.archive_type === 'rar';
-        if (isRar && (file.prev || file.next || file.encrypted)) {
-            document.getElementById('unsupportedTitle').textContent = file.encrypted ? 'Password Protected RAR Entry' : 'Split RAR Entry';
+        if (isRar && (file.prev || file.next || file.encrypted || file.redirect)) {
+            document.getElementById('unsupportedTitle').textContent = file.encrypted
+                ? 'Password Protected RAR Entry'
+                : (file.redirect ? 'Symlink / Redirection Entry' : 'Split RAR Entry');
             document.getElementById('unsupportedSub').innerHTML = file.encrypted
                 ? 'The data is encrypted. Use the <strong>Hex View</strong> tab to inspect the raw packed bytes.'
-                : 'This entry continues in another volume, so its data is not contiguous in this file.';
+                : (file.redirect
+                    ? 'This entry points to another file/path inside the archive.'
+                    : 'This entry continues in another volume, so its data is not contiguous in this file.');
             document.getElementById('unsupportedPreviewBox').classList.remove('hidden');
             return;
         }
@@ -2744,7 +3434,7 @@ HTML_TEMPLATE = r"""
                 if (!res.ok) throw new Error(data.error || "Failed to load CSV");
                 loader.classList.add('hidden');
 
-                const rows = data.content.trim().split('\n').map(r => r.split(','));
+                const rows = parseCsvRows(data.content.trim()).slice(0, 500);
                 const table = document.getElementById('csvTable');
                 table.innerHTML = rows.map((cols, i) => `
                     <tr class="${i === 0 ? 'bg-slate-100 font-bold sticky top-0 text-slate-700' : 'hover:bg-slate-50 border-t border-slate-100'}">
@@ -2802,7 +3492,9 @@ HTML_TEMPLATE = r"""
                 };
                 const lang = langMap[ext] || ext.replace('.', '') || 'plaintext';
                 codeBlock.className = `language-${lang}`;
-                Prism.highlightElement(codeBlock);
+                if (textContent.length <= 120000) {
+                    Prism.highlightElement(codeBlock);
+                }
 
                 // 🌟 Special banner for .url Internet Shortcuts
                 if (ext === '.url') {
@@ -2851,7 +3543,10 @@ HTML_TEMPLATE = r"""
             if (!res.ok) throw new Error(data.error || "Hex dump failed");
 
             const formatted = data.hex_dump.map(line => `${line.offset}  ${line.hex}  |${line.ascii}|`).join("\n");
-            hexContainer.textContent = formatted + (data.truncated ? "\n\n[... Truncated to first 4KB ...]" : "");
+            const note = (file.archive_type === 'rar' && !file.stored)
+                ? "[NOTE: Showing raw PACKED/COMPRESSED bytes from the RAR stream]\n\n"
+                : "";
+            hexContainer.textContent = note + formatted + (data.truncated ? "\n\n[... Truncated to first 4KB ...]" : "");
         } catch (err) {
             loader.classList.add('hidden');
             hexContainer.textContent = "Error generating hex dump: " + err.message;
@@ -2865,7 +3560,10 @@ HTML_TEMPLATE = r"""
 
         state.markdownFormatted = !state.markdownFormatted;
         if (state.markdownFormatted) {
-            mdRendered.innerHTML = marked.parse(state.rawTextContent);
+            const rawHtml = marked.parse(state.rawTextContent);
+            mdRendered.innerHTML = (window.DOMPurify && DOMPurify.sanitize)
+                ? DOMPurify.sanitize(rawHtml)
+                : escapeHtml(state.rawTextContent).replace(/\n/g, '<br>');
             mdRendered.classList.remove('hidden');
             codePre.classList.add('hidden');
             btn.textContent = "View Raw";
@@ -2928,10 +3626,12 @@ def api_list():
     if not url:
         return jsonify(error="Missing 'url' parameter"), 400
 
-    url = resolve_download_url(url)
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
-        return jsonify(error="Invalid URL scheme. Only HTTP and HTTPS are supported."), 400
+    try:
+        _validate_public_url(url)
+        url = resolve_download_url(url)
+        _validate_public_url(url)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
 
     path = request.args.get('path', '').strip('/')
     q = request.args.get('q', '').strip()
@@ -2954,27 +3654,39 @@ def api_list():
 
     # IF NOT IN CACHE: Check magic bytes to determine if it is RAR or ZIP
     if not cache_entry:
+        probe_size = None
         try:
-            headers = dict(DEFAULT_HEADERS, Range="bytes=0-15")
-            headers["Accept-Encoding"] = "identity"
-            with requests.get(url, headers=headers, timeout=(10, 15), stream=True) as probe_resp:
-                if probe_resp.status_code != 206:
-                    return jsonify(error=f"Server returned HTTP {probe_resp.status_code} (HTTP Range Requests not supported)."), 400
-                magic = b"".join(probe_resp.iter_content(16))[:16]
-
-                # Check for RAR4 / RAR5 signature
-                if magic.startswith(RAR5_SIG) or magic.startswith(RAR4_SIG):
-                    fmt = "RAR5" if magic.startswith(RAR5_SIG) else "RAR4"
+            headers = {"Range": "bytes=0-15", "Accept-Encoding": "identity"}
+            with borrow_session() as s:
+                with s.get(url, headers=headers, timeout=(10, 15), stream=True) as probe_resp:
+                    if probe_resp.status_code != 206:
+                        return jsonify(error=f"Server returned HTTP {probe_resp.status_code} (HTTP Range Requests not supported)."), 400
+                    resolved = probe_resp.url or url
+                    _validate_public_url(resolved)
+                    url = resolved
                     crange = probe_resp.headers.get("Content-Range", "")
                     tail = crange.rsplit("/", 1)[-1]
-                    total_sz = int(tail) if tail.isdigit() else None
+                    probe_size = int(tail) if tail.isdigit() else None
+                    magic = probe_resp.raw.read(16)
+
+                fmt, _ = find_rar_signature_offset(magic, allow_sfx=False)
+                if not fmt and magic.startswith(b"MZ"):
+                    with s.get(url, headers={"Range": "bytes=0-1048575", "Accept-Encoding": "identity"},
+                               timeout=(10, 20), stream=True) as sfx_resp:
+                        if sfx_resp.status_code == 206:
+                            sfx_head = b"".join(sfx_resp.iter_content(65536))
+                            fmt, _ = find_rar_signature_offset(sfx_head, allow_sfx=True)
+
+                if fmt:
                     return jsonify(
                         is_rar=True,
                         archive_format=fmt,
-                        file_size=total_sz,
-                        file_size_str=format_size(total_sz),
-                        resolved_url=probe_resp.url or url
+                        file_size=probe_size,
+                        file_size_str=format_size(probe_size),
+                        resolved_url=url
                     )
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
         except Exception as e:
             return jsonify(error=f"Remote probe failed: {e}"), 500
 
@@ -2985,7 +3697,7 @@ def api_list():
             total_uncomp_size = 0
             total_comp_size = 0
             zip_infos = {}
-            with RemoteZip(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=NETWORK_TIMEOUT, support_suffix_range=False) as rz:
+            with _make_remote_zip(url, known_size=probe_size) as rz:
                 for info in rz.infolist():
                     norm_name = info.filename.replace('\\', '/')
                     zip_infos[norm_name] = info
@@ -3072,6 +3784,8 @@ def api_list():
                 ZIP_CACHE[url] = {
                     'tree': tree,
                     'flat_files': flat_files,
+                    'zip_infos': zip_infos,
+                    'file_size': probe_size,
                     'archive_stats': archive_stats,
                     'timestamp': time.time(),
                     'archive_type': 'zip'
@@ -3116,12 +3830,9 @@ def api_list():
 
         for f in flat_files:
             if scope == 'current':
-                if path:
-                    if not (f['name'].startswith(path + '/') or f['folder_path'] == path):
-                        continue
-                else:
-                    if f['folder_path'] not in ("", "/"):
-                        continue
+                target_folder = path if path else "/"
+                if f['folder_path'] != target_folder:
+                    continue
             if matcher(f) and matches_category(f):
                 matched_files.append(f)
     else:
@@ -3241,6 +3952,15 @@ def api_rar_rescan():
     url = resolve_download_url(url)
     with ZIP_CACHE_LOCK:
         ZIP_CACHE.pop(url, None)
+    _clear_preview_cache_for_url(url)
+    with _SLICE_CACHE_LOCK:
+        for k in [k for k in _SLICE_CACHE if k[0] == url and _SLICE_CACHE[k]['refs'] == 0]:
+            ent = _SLICE_CACHE.pop(k)
+            try:
+                if os.path.exists(ent['path']):
+                    os.remove(ent['path'])
+            except Exception:
+                pass
     return jsonify(status="cleared")
 
 
@@ -3262,13 +3982,53 @@ def _norm(name):
     return name.replace('\\', '/')
 
 
+def _get_cache_entry(url):
+    with ZIP_CACHE_LOCK:
+        ent = ZIP_CACHE.get(url)
+        if ent:
+            ent['timestamp'] = time.time()
+        return ent
+
+
 def find_rar_entry(url, filename):
     """Returns (is_rar_archive, file_obj_or_None) for a cached RAR listing."""
-    cached = ZIP_CACHE.get(url)
+    cached = _get_cache_entry(url)
     if not cached or cached.get('archive_type') != 'rar':
         return False, None
     wanted = _norm(filename)
     return True, next((f for f in cached['flat_files'] if _norm(f['name']) == wanted), None)
+
+
+def _parse_single_byte_range(range_hdr, total_size):
+    """Parse HTTP 'Range: bytes=start-end' -> (start, end) inclusive, or None."""
+    if not range_hdr or total_size <= 0:
+        return None
+    m = re.match(r'^\s*bytes=(\d*)-(\d*)\s*$', range_hdr)
+    if not m:
+        return None
+    s_raw, e_raw = m.group(1), m.group(2)
+    if not s_raw and not e_raw:
+        return None
+    if not s_raw:
+        suffix = int(e_raw)
+        if suffix <= 0:
+            return None
+        return max(0, total_size - suffix), total_size - 1
+    start = int(s_raw)
+    end = int(e_raw) if e_raw else total_size - 1
+    if start >= total_size or end < start:
+        return None
+    return start, min(end, total_size - 1)
+
+
+def _stream_exact_range(url, abs_start, length):
+    sent = 0
+    chunk_sz = 256 * 1024
+    while sent < length:
+        n = min(chunk_sz, length - sent)
+        data = _fetch_range_retry(url, abs_start + sent, n)
+        sent += len(data)
+        yield data
 
 
 def fetch_range(url, off, n):
@@ -3301,49 +4061,41 @@ def _make_remote_zip(url, known_size=None):
     )
 
 
-def _iter_zip_member_direct(url, info, limit=None):
-    """Stream/decompress a cached ZIP member in 1 HTTP Range request without re-reading the Central Directory."""
+def _iter_zip_member_direct(url, info, limit=None, verify_crc=False):
+    """Stream/decompress a cached ZIP member using minimal HTTP Range requests without re-reading the Central Directory."""
     if info.file_size == 0:
         return
     if info.flag_bits & 0x1:
         raise RuntimeError("File is password protected")
 
     off = info.header_offset
+    hdr = _fetch_range_retry(url, off, 30)
+    sig, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack('<4sHHHHHIIIHH', hdr)
+    if sig != b'PK\x03\x04':
+        raise IOError("Invalid ZIP local header signature")
+    data_start = off + 30 + fn_len + ex_len
+
     comp_left = info.compress_size
-    if limit is not None:
-        # Request just enough compressed bytes so the HTTP response completes cleanly & keeps TLS alive
+    if limit is not None and not verify_crc:
         comp_fetch = min(comp_left, limit if info.compress_type == 0 else max(64 * 1024, limit))
     else:
         comp_fetch = comp_left
 
-    end = off + 4096 + comp_fetch - 1
-    headers = {"Range": f"bytes={off}-{end}", "Accept-Encoding": "identity"}
+    if comp_fetch <= 0:
+        return
+    end = data_start + comp_fetch - 1
+    headers = {"Range": f"bytes={data_start}-{end}", "Accept-Encoding": "identity"}
 
     decomp = zipfile._get_decompressor(info.compress_type) if info.compress_type != 0 else None
     sent = 0
+    crc = 0
     with borrow_session() as s:
         with s.get(url, headers=headers, stream=True, timeout=NETWORK_TIMEOUT) as r:
             if r.status_code not in (200, 206):
                 raise IOError(f"HTTP {r.status_code} reading ZIP member")
-            it = r.iter_content(64 * 1024)
-            buf = bytearray()
-            while len(buf) < 30:
-                chunk = next(it, b"")
-                if not chunk:
-                    raise IOError("Truncated ZIP local header")
-                buf += chunk
-            sig, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack('<4sHHHHHIIIHH', buf[:30])
-            if sig != b'PK\x03\x04':
-                raise IOError("Invalid ZIP local header signature")
-            skip = 30 + fn_len + ex_len
-            while len(buf) < skip:
-                chunk = next(it, b"")
-                if not chunk:
-                    raise IOError("Truncated ZIP local header fields")
-                buf += chunk
 
             def emit_plain(raw):
-                nonlocal sent
+                nonlocal sent, crc
                 if not raw:
                     return None
                 if limit is not None:
@@ -3352,29 +4104,30 @@ def _iter_zip_member_direct(url, info, limit=None):
                         return None
                     raw = raw[:need]
                 sent += len(raw)
+                if verify_crc:
+                    crc = zlib.crc32(raw, crc)
                 return raw
 
-            rem = bytes(buf[skip:])[:comp_left]
-            comp_left -= len(rem)
-            if rem:
-                out = emit_plain(decomp.decompress(rem) if decomp else rem)
-                if out:
-                    yield out
-            while comp_left > 0 and (limit is None or sent < limit):
-                chunk = next(it, b"")
-                if not chunk:
+            for chunk in r.iter_content(64 * 1024):
+                if not chunk or comp_left <= 0:
+                    break
+                if limit is not None and sent >= limit and not verify_crc:
                     break
                 chunk = chunk[:comp_left]
                 comp_left -= len(chunk)
                 out = emit_plain(decomp.decompress(chunk) if decomp else chunk)
                 if out:
                     yield out
-            if comp_left == 0 and decomp is not None and (limit is None or sent < limit):
+
+            if comp_left == 0 and decomp is not None and (limit is None or sent < limit or verify_crc):
                 flush_fn = getattr(decomp, 'flush', None)
                 if flush_fn:
                     out = emit_plain(flush_fn())
                     if out:
                         yield out
+
+    if verify_crc and limit is None and (crc & 0xFFFFFFFF) != info.CRC:
+        raise IOError(f"CRC mismatch for {info.filename}")
 
 
 @app.route('/api/raw', methods=['GET'])
@@ -3384,9 +4137,23 @@ def api_raw():
     if not url or not filename:
         return "Missing parameters", 400
 
-    url = resolve_download_url(url)
+    try:
+        _validate_public_url(url)
+        url = resolve_download_url(url)
+        _validate_public_url(url)
+    except ValueError as e:
+        return str(e), 400
+
     _, ext = os.path.splitext(filename.lower())
     mime = MIME_OVERRIDES.get(ext) or mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+    # Neutralize HTML/SVG active content served from untrusted archives
+    sec_headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
+        "Cache-Control": "public, max-age=3600",
+    }
+    if ext in ('.html', '.htm', '.xhtml', '.xml', '.svg'):
+        sec_headers["Content-Disposition"] = f'attachment; filename="{os.path.basename(_norm(filename))}"'
 
     # RAR entries
     is_rar, f_obj = find_rar_entry(url, filename)
@@ -3397,24 +4164,48 @@ def api_raw():
         if block:
             return block, 400
         if f_obj.get('stored'):
-            return Response(stream_with_context(stream_rar_member(url, f_obj)),
-                            headers={"Content-Type": mime, "Content-Length": str(f_obj['size']),
-                                     "Cache-Control": "public, max-age=3600"})
-        try:
-            raw_data = extract_rar_entry_bytes(url, f_obj, f_obj['name'])
-        except Exception as e:
-            return f"{e}", 400
-        return Response(raw_data, headers={"Content-Type": mime, "Cache-Control": "public, max-age=3600"})
+            br = _parse_single_byte_range(request.headers.get('Range'), f_obj['size'])
+            if br is not None:
+                start, end = br
+                length = end - start + 1
+                hdrs = dict(sec_headers, **{
+                    "Content-Type": mime,
+                    "Content-Length": str(length),
+                    "Content-Range": f"bytes {start}-{end}/{f_obj['size']}",
+                    "Accept-Ranges": "bytes",
+                })
+                return Response(stream_with_context(_stream_exact_range(url, f_obj['offset'] + start, length)),
+                                status=206, headers=hdrs)
+            hdrs = dict(sec_headers, **{"Content-Type": mime, "Content-Length": str(f_obj['size']), "Accept-Ranges": "bytes"})
+            return Response(stream_with_context(stream_rar_member(url, f_obj)), headers=hdrs)
+        hdrs = dict(sec_headers, **{"Content-Type": mime, "Content-Length": str(f_obj['size'])})
+        return Response(stream_with_context(stream_rar_extracted_entry(url, f_obj, f_obj['name'])), headers=hdrs)
 
-
-
-    cached = ZIP_CACHE.get(url)
+    cached = _get_cache_entry(url)
     zinfo = cached.get('zip_infos', {}).get(_norm(filename)) if cached else None
     if zinfo is not None:
-        return Response(
-            stream_with_context(_iter_zip_member_direct(url, zinfo)),
-            headers={"Content-Type": mime, "Content-Length": str(zinfo.file_size), "Cache-Control": "public, max-age=3600"}
-        )
+        if zinfo.compress_type == 0:
+            br = _parse_single_byte_range(request.headers.get('Range'), zinfo.file_size)
+            if br is not None:
+                start, end = br
+                length = end - start + 1
+                hdr30 = _fetch_range_retry(url, zinfo.header_offset, 30)
+                sig, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack('<4sHHHHHIIIHH', hdr30)
+                if sig != b'PK\x03\x04':
+                    return "Invalid ZIP local header", 500
+                data_start = zinfo.header_offset + 30 + fn_len + ex_len
+                hdrs = dict(sec_headers, **{
+                    "Content-Type": mime,
+                    "Content-Length": str(length),
+                    "Content-Range": f"bytes {start}-{end}/{zinfo.file_size}",
+                    "Accept-Ranges": "bytes",
+                })
+                return Response(stream_with_context(_stream_exact_range(url, data_start + start, length)),
+                                status=206, headers=hdrs)
+        hdrs = dict(sec_headers, **{"Content-Type": mime, "Content-Length": str(zinfo.file_size)})
+        if zinfo.compress_type == 0:
+            hdrs["Accept-Ranges"] = "bytes"
+        return Response(stream_with_context(_iter_zip_member_direct(url, zinfo)), headers=hdrs)
 
 
     # ZIP File streaming
@@ -3454,11 +4245,18 @@ def api_view():
     if not url or not filename:
         return jsonify(error="Missing parameters"), 400
 
-    url = resolve_download_url(url)
+    try:
+        _validate_public_url(url)
+        url = resolve_download_url(url)
+        _validate_public_url(url)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
     cache_key = (url, _norm(filename), mode)
     with _PREVIEW_CACHE_LOCK:
         if cache_key in _PREVIEW_CACHE:
-            return jsonify(_PREVIEW_CACHE[cache_key])
+            val = _PREVIEW_CACHE.pop(cache_key)
+            _PREVIEW_CACHE[cache_key] = val  # LRU refresh
+            return jsonify(val)
 
     # 1. Handle RAR Archives
     is_rar, f_obj = find_rar_entry(url, filename)
@@ -3488,7 +4286,7 @@ def api_view():
             if f_obj.get('stored'):
                 data = fetch_range(url, off, min(LIMIT, f_obj['size'])) if f_obj['size'] > 0 else b""
             else:
-                data = extract_rar_entry_bytes(url, f_obj, f_obj['name'])[:LIMIT]
+                data = extract_rar_entry_bytes(url, f_obj, f_obj['name'], max_bytes=LIMIT)
         except Exception as e:
             return jsonify(error=f"{e}"), 400
         try:
@@ -3498,7 +4296,7 @@ def api_view():
         return _cache_preview(cache_key, {"content": content, "size": len(data)})
 
     # 2. Fast Path for Cached ZIP Archives (1 HTTP request, no Central Directory re-download)
-    cached = ZIP_CACHE.get(url)
+    cached = _get_cache_entry(url)
     zinfo = cached.get('zip_infos', {}).get(_norm(filename)) if cached else None
     if zinfo is not None:
         try:
@@ -3731,44 +4529,45 @@ def _attachment_headers(filename, length, mime):
 
 
 def stream_rar_member(url, file_obj, result=None):
-    """Streams a STORED (method 0) RAR entry via HTTP Range requests, verifying CRC32 when the header has one.
-    If `result` is a dict, the computed CRC32 is stored in result['crc'] once the entry has been fully sent."""
+    """Streams a STORED (method 0) RAR entry via HTTP Range requests (parallel 4x1MB for files > 2 MB),
+    verifying CRC32 when present."""
     offset = file_obj['offset']
     size = file_obj['size']
-    sent = 0
     crc = 0
-    retries = 0
-    session = requests.Session()
-    session.headers.update(DEFAULT_HEADERS)
-    session.headers["Accept-Encoding"] = "identity"
-    try:
+
+    if size <= 0:
+        pass
+    elif size > 2 * 1024 * 1024:
+        part_sz = 1024 * 1024
+        offsets = list(range(0, size, part_sz))
+        ex = ThreadPoolExecutor(max_workers=4)
+        in_flight = {}
+        next_q = 0
+        try:
+            while next_q < len(offsets) and len(in_flight) < 6:
+                o = offsets[next_q]
+                in_flight[next_q] = ex.submit(_fetch_range_retry, url, offset + o, min(part_sz, size - o))
+                next_q += 1
+            for i in range(len(offsets)):
+                chunk = in_flight.pop(i).result()
+                while next_q < len(offsets) and len(in_flight) < 6:
+                    o = offsets[next_q]
+                    in_flight[next_q] = ex.submit(_fetch_range_retry, url, offset + o, min(part_sz, size - o))
+                    next_q += 1
+                crc = zlib.crc32(chunk, crc)
+                yield chunk
+        finally:
+            for fut in in_flight.values():
+                fut.cancel()
+            ex.shutdown(wait=False)
+    else:
+        sent = 0
         while sent < size:
             chunk_to_read = min(CHUNK_SIZE, size - sent)
-            curr_off = offset + sent
-            r = None
-            try:
-                r = session.get(url, headers={"Range": f"bytes={curr_off}-{curr_off + chunk_to_read - 1}"},
-                                timeout=NETWORK_TIMEOUT, stream=True)
-                if r.status_code != 206:
-                    raise OSError(f"HTTP {r.status_code} while fetching chunk")
-                data = b"".join(r.iter_content(64 * 1024))
-                if len(data) != chunk_to_read:
-                    raise IOError(f"Remote stream ended prematurely at byte {sent}/{size}")
-            except Exception:
-                retries += 1
-                if retries > MAX_MEMBER_RETRIES:
-                    raise
-                time.sleep(min(2 ** retries, 15))
-                continue
-            finally:
-                if r is not None:
-                    r.close()
-            retries = 0
+            data = _fetch_range_retry(url, offset + sent, chunk_to_read)
             sent += len(data)
             crc = zlib.crc32(data, crc)
             yield data
-    finally:
-        session.close()
 
     crc &= 0xFFFFFFFF
     exp = file_obj.get('crc_int')
@@ -3779,21 +4578,25 @@ def stream_rar_member(url, file_obj, result=None):
 
 
 def _rar_zip_response(url, matched_files, zip_name):
-    """Builds an on-the-fly .zip from STORED RAR entries with an exact Content-Length.
-    Entries whose RAR header has no CRC32 (e.g. BLAKE2-only archives) use a ZIP data descriptor:
-    the CRC is computed while streaming and written afterwards, so the zip is still valid."""
+    """Builds an on-the-fly .zip from STORED or COMPRESSED RAR entries with an exact Content-Length.
+    Entries without CRC32 (e.g. BLAKE2sp-only) use a ZIP data descriptor written after streaming."""
     if not matched_files:
         return "No matching files in archive", 404
 
     bad = []
+    needs_extractor = False
     for arc, f in matched_files:
-        why = rar_entry_blocker(f) or (None if f.get('stored') else f"compressed, {f.get('method')}")
+        why = rar_entry_blocker(f)
         if why:
             bad.append(f"{arc} ({why})")
+        elif not f.get('stored'):
+            needs_extractor = True
     if bad:
         return ("Cannot package these RAR entries into a .zip on the fly: " + ", ".join(bad[:5])
-                + (" ..." if len(bad) > 5 else "")
-                + ". Only stored, non-split, unencrypted entries can be streamed."), 400
+                + (" ..." if len(bad) > 5 else "")), 400
+    if needs_extractor and not find_rar_extractor():
+        return ("Cannot package compressed RAR entries: no RAR-capable extractor found on server. "
+                "Install unrar or 7zz/7z (with RAR5 support), or set RAR_EXTRACTOR."), 400
 
     plan, offset = [], 0
     for arcname, f in matched_files:
@@ -3817,7 +4620,7 @@ def _rar_zip_response(url, matched_files, zip_name):
             for i, p in enumerate(plan))
 
     placeholder = [p['crc'] or 0 for p in plan]
-    cd_len = len(central(placeholder))        # entry length does not depend on the CRC value
+    cd_len = len(central(placeholder))
     total = offset + cd_len + len(_end_records(len(plan), cd_len, offset))
 
     def stream_rar_zip():
@@ -3825,7 +4628,10 @@ def _rar_zip_response(url, matched_files, zip_name):
         for i, p in enumerate(plan):
             yield p['lh']
             res = {}
-            yield from stream_rar_member(url, p['f'], res)
+            if p['f'].get('stored'):
+                yield from stream_rar_member(url, p['f'], res)
+            else:
+                yield from stream_rar_extracted_entry(url, p['f'], p['f']['name'], res)
             final[i] = res.get('crc', 0)
             if p['dd_len']:
                 yield _data_descriptor(final[i], p['f']['size'])
@@ -3955,9 +4761,11 @@ def _pick_cached_zip_infos(url):
 
 
 def _zip_response(url, picker, zip_name):
-    infos = _pick_cached_zip_infos(url)
+    cached = _get_cache_entry(url)
+    infos = list(cached['zip_infos'].values()) if (cached and cached.get('zip_infos')) else None
     if infos is None:
-        with _make_remote_zip(url) as rz:
+        known_sz = cached.get('file_size') if cached else None
+        with _make_remote_zip(url, known_size=known_sz) as rz:
             infos = rz.infolist()
     try:
         members = picker(infos)
@@ -3983,10 +4791,15 @@ def download():
     filename = request.args.get('filename')
     if not url or not filename:
         return "Missing parameters", 400
-    url = resolve_download_url(url)
+    try:
+        _validate_public_url(url)
+        url = resolve_download_url(url)
+        _validate_public_url(url)
+    except ValueError as e:
+        return str(e), 400
     wanted = _norm(filename)
 
-    # 1. Handle RAR Archives
+    # 1. Handle RAR Archives (stored AND compressed/solid!)
     is_rar, f_obj = find_rar_entry(url, filename)
     if is_rar:
         if not f_obj:
@@ -3994,13 +4807,16 @@ def download():
         block = rar_entry_blocker(f_obj)
         if block:
             return block, 400
-        if not f_obj.get('stored'):
-            return (f"Cannot download compressed RAR entry ({f_obj.get('method')}) directly. "
-                    "Solid and compressed RAR archives require full unrar decompression."), 400
-
         base = os.path.basename(wanted)
         mime, _ = mimetypes.guess_type(base)
-        return Response(stream_with_context(stream_rar_member(url, f_obj)),
+        if f_obj.get('stored'):
+            gen = stream_rar_member(url, f_obj)
+        else:
+            if not find_rar_extractor():
+                return ("No RAR-capable extractor found on server. Install unrar or 7zz/7z "
+                        "(with RAR5 support), or set the RAR_EXTRACTOR environment variable."), 400
+            gen = stream_rar_extracted_entry(url, f_obj, f_obj['name'])
+        return Response(stream_with_context(gen),
                         headers=_attachment_headers(base, f_obj['size'], mime or "application/octet-stream"))
 
     # 2. Handle Standard ZIP Archives
@@ -4014,7 +4830,7 @@ def download():
         if info.compress_type == 0 and info.file_size > 2 * 1024 * 1024:
             gen = _stream_stored_parallel(url, info)
         else:
-            gen = _iter_zip_member_direct(url, info)
+            gen = _iter_zip_member_direct(url, info, verify_crc=True)
         return Response(stream_with_context(gen),
                         headers=_attachment_headers(base, info.file_size, "application/octet-stream"))
 
@@ -4049,12 +4865,17 @@ def download_folder():
     folder = request.args.get('folder', '').strip('/')
     if not url:
         return "Missing parameters", 400
-    url = resolve_download_url(url)
+    try:
+        _validate_public_url(url)
+        url = resolve_download_url(url)
+        _validate_public_url(url)
+    except ValueError as e:
+        return str(e), 400
     prefix = (folder + '/') if folder else ''
     zip_name = (folder.split('/')[-1] if folder else 'archive_root') + '.zip'
 
     # 1. Handle RAR Archives
-    cached = ZIP_CACHE.get(url)
+    cached = _get_cache_entry(url)
     if cached and cached.get('archive_type') == 'rar':
         matched = []
         for f in cached['flat_files']:
@@ -4078,22 +4899,36 @@ def download_folder():
     return _zip_response(url, picker, zip_name)
 
 
-@app.route('/download_batch', methods=['GET'])
+@app.route('/download_batch', methods=['GET', 'POST'])
 def download_batch():
-    url = request.args.get('url')
-    raw = request.args.get('files', '')
-    if not url or not raw:
+    src = request.values
+    url = src.get('url')
+    file_list = src.getlist('file')
+    if not file_list:
+        raw = src.get('files', '')
+        file_list = [f.strip() for f in raw.split(',') if f.strip()]
+    if not url or not file_list:
         return "Missing parameters", 400
-    url = resolve_download_url(url)
-    wanted = set(_norm(f.strip()) for f in raw.split(',') if f.strip())
+    try:
+        _validate_public_url(url)
+        url = resolve_download_url(url)
+        _validate_public_url(url)
+    except ValueError as e:
+        return str(e), 400
+
+    wanted = {_norm(f) for f in file_list if f.strip()}
+    wanted_basenames = {w for w in wanted if '/' not in w}
+
+    def _matches(norm_path):
+        return norm_path in wanted or os.path.basename(norm_path) in wanted_basenames
 
     # 1. Handle RAR Archives
-    cached = ZIP_CACHE.get(url)
+    cached = _get_cache_entry(url)
     if cached and cached.get('archive_type') == 'rar':
         out, used = [], set()
         for f in cached['flat_files']:
             n = _norm(f['name'])
-            if n in wanted or os.path.basename(n) in wanted:
+            if _matches(n):
                 out.append((_unique(os.path.basename(n), used), f))
         return _rar_zip_response(url, out, 'selected_files.zip')
 
@@ -4104,7 +4939,7 @@ def download_batch():
             n = _norm(info.filename)
             if n.endswith('/'):
                 continue
-            if n in wanted or os.path.basename(n) in wanted:
+            if _matches(n):
                 out.append((_unique(os.path.basename(n), used), info))
         return out
 
