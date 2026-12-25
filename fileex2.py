@@ -98,7 +98,12 @@ STORED_LABEL = "Stored (No compression)"
 
 EXT_CATEGORIES = {
     'image': {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.bmp', '.avif', '.tiff'},
-    'audio': {'.mp3', '.wav', '.ogg', '.m4a', '.flac', '.aac', '.opus'},
+    'audio': {'.mp3', '.wav', '.ogg', '.oga', '.m4a', '.m4b', '.flac', '.aac', '.opus',
+              '.weba', '.aiff', '.aif', '.wma', '.caf', '.amr', '.ac3', '.eac3', '.dts',
+              '.wv', '.ape', '.alac', '.mid', '.midi'},
+    'video': {'.mp4', '.m4v', '.webm', '.mov', '.ogv', '.mkv', '.avi',
+              '.wmv', '.flv', '.f4v', '.ts', '.m2ts', '.mts', '.mpg', '.mpeg',
+              '.3gp', '.3g2', '.vob', '.asf', '.divx'},
     'code': {'.py', '.js', '.ts', '.html', '.css', '.json', '.yaml', '.yml', '.xml', '.sh',
              '.bat', '.ps1', '.c', '.cpp', '.h', '.hpp', '.rs', '.go', '.java', '.php',
              '.rb', '.sql', '.toml', '.ini', '.cfg', '.conf', '.env', '.vue', '.jsx', '.tsx', '.lua',
@@ -2236,6 +2241,7 @@ HTML_TEMPLATE = r"""
                     <button onclick="setCategory('code')" class="cat-chip px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 transition" data-cat="code">Code</button>
                     <button onclick="setCategory('image')" class="cat-chip px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 transition" data-cat="image">Images</button>
                     <button onclick="setCategory('audio')" class="cat-chip px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 transition" data-cat="audio">Audio</button>
+                    <button onclick="setCategory('video')" class="cat-chip px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 transition" data-cat="video">Video</button>
                     <button onclick="setCategory('doc')" class="cat-chip px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 transition" data-cat="doc">Docs</button>
                     <button onclick="setCategory('archive')" class="cat-chip px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 transition" data-cat="archive">Archives</button>
                     <button onclick="setCategory('large')" class="cat-chip px-3 py-1.5 text-xs font-semibold rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 transition" data-cat="large">&gt;10MB</button>
@@ -2385,8 +2391,33 @@ HTML_TEMPLATE = r"""
                     </div>
 
                     <!-- Audio Preview Container -->
-                    <div id="audioPreviewBox" class="hidden text-center py-6 bg-slate-900 rounded-2xl">
-                        <audio id="audioPreviewTag" controls class="w-3/4 mx-auto"></audio>
+                    <div id="audioPreviewBox" class="hidden space-y-2">
+                        <div class="text-center py-6 px-4 bg-slate-900 rounded-2xl border border-slate-800">
+                            <audio id="audioPreviewTag" controls preload="metadata" class="w-full max-w-lg mx-auto"></audio>
+                        </div>
+                        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-1">
+                            <span id="audioPreviewHint">Streaming directly over HTTP Range requests</span>
+                            <div class="flex items-center gap-3">
+                                <button id="audioTranscodeBtn" type="button" onclick="startFfmpegTranscode('audio')" class="hidden font-semibold text-amber-600 hover:text-amber-800 transition cursor-pointer">Transcode (MP3)</button>
+                                <button id="audioCopyStreamBtn" type="button" onclick="copyStreamUrl()" class="font-semibold text-slate-600 hover:text-slate-900 transition cursor-pointer">Copy URL (VLC/mpv)</button>
+                                <a id="audioOpenNewTab" href="#" target="_blank" rel="noopener noreferrer" class="font-semibold text-indigo-600 hover:text-indigo-800 transition">Open in new tab &nearr;</a>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Video Preview Container -->
+                    <div id="videoPreviewBox" class="hidden space-y-2">
+                        <div class="bg-black rounded-2xl overflow-hidden shadow-inner border border-slate-800">
+                            <video id="videoPreviewTag" controls playsinline preload="metadata" class="w-full max-h-[65vh] mx-auto bg-black"></video>
+                        </div>
+                        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-1">
+                            <span id="videoPreviewHint">Streaming directly over HTTP Range requests (seeking enabled)</span>
+                            <div class="flex items-center gap-3">
+                                <button id="videoTranscodeBtn" type="button" onclick="startFfmpegTranscode('video')" class="hidden font-semibold text-amber-600 hover:text-amber-800 transition cursor-pointer">Transcode (H.264)</button>
+                                <button id="videoCopyStreamBtn" type="button" onclick="copyStreamUrl()" class="font-semibold text-slate-600 hover:text-slate-900 transition cursor-pointer">Copy URL (VLC/mpv)</button>
+                                <a id="videoOpenNewTab" href="#" target="_blank" rel="noopener noreferrer" class="font-semibold text-indigo-600 hover:text-indigo-800 transition">Open in new tab &nearr;</a>
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Code / Text Viewer -->
@@ -2403,9 +2434,15 @@ HTML_TEMPLATE = r"""
                     </div>
 
                     <!-- Unsupported / RAR Compressed Banner -->
-                    <div id="unsupportedPreviewBox" class="hidden py-8 text-center bg-slate-50 border border-dashed border-slate-200 rounded-xl">
-                        <p id="unsupportedTitle" class="text-xs text-slate-500 font-semibold">Inline preview is not supported for this file type.</p>
-                        <p id="unsupportedSub" class="text-xs text-slate-400 mt-1">Use the <strong>Hex View</strong> tab to inspect binary bytes, or download the file.</p>
+                    <div id="unsupportedPreviewBox" class="hidden py-8 text-center bg-slate-50 border border-dashed border-slate-200 rounded-xl space-y-3">
+                        <div>
+                            <p id="unsupportedTitle" class="text-xs text-slate-500 font-semibold">Inline preview is not supported for this file type.</p>
+                            <p id="unsupportedSub" class="text-xs text-slate-400 mt-1">Use the <strong>Hex View</strong> tab to inspect binary bytes, or download the file.</p>
+                        </div>
+                        <div id="unsupportedActions" class="hidden flex items-center justify-center gap-2 flex-wrap">
+                            <button id="unsupportedCopyStreamBtn" type="button" onclick="copyStreamUrl()" class="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold rounded-lg transition cursor-pointer">Copy Stream URL (VLC/mpv)</button>
+                            <button id="unsupportedTranscodeBtn" type="button" onclick="startFfmpegTranscode(state.activeFile && state.activeFile.category === 'audio' ? 'audio' : 'video')" class="hidden px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-lg transition cursor-pointer">Transcode Live with FFmpeg</button>
+                        </div>
                     </div>
                 </div>
 
@@ -2659,6 +2696,40 @@ HTML_TEMPLATE = r"""
     let isHashUpdating = false;
     let rarEventSource = null;
     let listAbortController = null;
+    let hasFfmpeg = false;
+    fetch('/api/capabilities').then(r => r.ok ? r.json() : {}).then(c => { hasFfmpeg = !!c.ffmpeg; }).catch(() => {});
+
+    function getActiveRawUrl() {
+        if (!state.activeFile) return '';
+        return window.location.origin + `/api/raw?url=${encodeURIComponent(state.url)}&filename=${encodeURIComponent(state.activeFile.name)}`;
+    }
+
+    function copyStreamUrl() {
+        const u = getActiveRawUrl();
+        if (!u) return;
+        copyToClipboard(u, () => alert("Stream URL copied!\nIn VLC: Media -> Open Network Stream -> paste."));
+    }
+
+    function startFfmpegTranscode(kind) {
+        if (!state.activeFile) return;
+        const tUrl = `/api/transcode?url=${encodeURIComponent(state.url)}&filename=${encodeURIComponent(state.activeFile.name)}&kind=${encodeURIComponent(kind)}`;
+        document.getElementById('unsupportedPreviewBox').classList.add('hidden');
+        if (kind === 'audio') {
+            const audio = document.getElementById('audioPreviewTag');
+            document.getElementById('audioPreviewHint').textContent = 'Live-transcoding to MP3 via FFmpeg (no seeking)';
+            audio.onerror = () => showUnsupportedError('FFmpeg failed to transcode this audio stream.');
+            audio.src = tUrl;
+            document.getElementById('audioPreviewBox').classList.remove('hidden');
+            audio.play().catch(() => {});
+        } else {
+            const video = document.getElementById('videoPreviewTag');
+            document.getElementById('videoPreviewHint').textContent = 'Live-transcoding to H.264/AAC via FFmpeg (no seeking)';
+            video.onerror = () => showUnsupportedError('FFmpeg failed to transcode this video stream (e.g. non-faststart MP4 piped to stdin). Download or open in VLC.');
+            video.src = tUrl;
+            document.getElementById('videoPreviewBox').classList.remove('hidden');
+            video.play().catch(() => {});
+        }
+    }
 
     window.addEventListener('DOMContentLoaded', () => {
         parseHashState();
@@ -3047,6 +3118,8 @@ HTML_TEMPLATE = r"""
                 return `<svg class="w-4 h-4 text-emerald-500 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z"></path></svg>`;
             case 'audio':
                 return `<svg class="w-4 h-4 text-purple-500 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 9l10.5-3m0 6.553v3.75a2.25 2.25 0 01-1.632 2.163l-1.32.377a1.875 1.875 0 01-2.298-1.815V15.75m5.25-6.553l-5.25 1.5m0 0v5.25"></path></svg>`;
+            case 'video':
+                return `<svg class="w-4 h-4 text-fuchsia-500 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 10.5l4.72-4.72a.75.75 0 011.28.53v11.38a.75.75 0 01-1.28.53l-4.72-4.72M4.5 18.75h9a2.25 2.25 0 002.25-2.25v-9a2.25 2.25 0 00-2.25-2.25h-9A2.25 2.25 0 002.25 7.5v9a2.25 2.25 0 002.25 2.25z"></path></svg>`;
             case 'doc':
                 return `<svg class="w-4 h-4 text-indigo-500 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"></path></svg>`;
             case 'archive':
@@ -3519,9 +3592,11 @@ HTML_TEMPLATE = r"""
         modal.classList.add('opacity-0');
         setTimeout(() => {
             modal.classList.add('hidden');
-            // Stop audio playback immediately
+            // Stop audio & video playback immediately and cancel active range stream
             const audio = document.getElementById('audioPreviewTag');
-            if (audio) { audio.pause(); audio.src = ""; }
+            if (audio) { audio.pause(); audio.removeAttribute('src'); audio.load(); }
+            const video = document.getElementById('videoPreviewTag');
+            if (video) { video.pause(); video.removeAttribute('src'); video.load(); }
             // Clear image and PDF iframe to release RAM
             const img = document.getElementById('imagePreviewTag');
             if (img) img.src = "";
@@ -3582,12 +3657,16 @@ HTML_TEMPLATE = r"""
 
         // 1. Reset & hide all preview containers
         [
-            'imagePreviewBox', 'audioPreviewBox', 'codePreviewBox',
+            'imagePreviewBox', 'audioPreviewBox', 'videoPreviewBox', 'codePreviewBox',
             'pdfPreviewTag', 'csvPreviewBox', 'unsupportedPreviewBox'
         ].forEach(id => {
             const el = document.getElementById(id);
             if (el) el.classList.add('hidden');
         });
+        const oldVideo = document.getElementById('videoPreviewTag');
+        if (oldVideo) { oldVideo.pause(); oldVideo.removeAttribute('src'); oldVideo.load(); }
+        const oldAudio = document.getElementById('audioPreviewTag');
+        if (oldAudio) { oldAudio.pause(); oldAudio.removeAttribute('src'); oldAudio.load(); }
 
         // 2. RAR entries whose data cannot be read from this one URL
         const isRar = file.archive_type === 'rar';
@@ -3605,8 +3684,10 @@ HTML_TEMPLATE = r"""
         }
 
         // 3. Compressed RAR entries: text/code/doc/image can be unpacked server-side; the rest cannot
+        const unspAct = document.getElementById('unsupportedActions');
+        if (unspAct) unspAct.classList.add('hidden');
         const isCompressedRar = isRar && !file.stored;
-        const isPreviewable = file.category === 'code' || file.category === 'doc' || file.category === 'image';
+        const isPreviewable = file.category === 'code' || file.category === 'doc' || file.category === 'image' || file.category === 'audio' || file.category === 'video';
 
         if (isCompressedRar && !isPreviewable) {
             document.getElementById('unsupportedTitle').textContent = `Compressed RAR Entry (${file.method || 'Solid'})`;
@@ -3648,8 +3729,58 @@ HTML_TEMPLATE = r"""
         // 5. Audio
         else if (file.category === 'audio') {
             const audio = document.getElementById('audioPreviewTag');
+            const aBox = document.getElementById('audioPreviewBox');
+            const aHint = document.getElementById('audioPreviewHint');
+            const aTab = document.getElementById('audioOpenNewTab');
+            const aTrans = document.getElementById('audioTranscodeBtn');
+            const isSeekable = (file.archive_type === 'rar' && file.stored) || (file.archive_type === 'zip' && (file.method || '').toLowerCase().includes('stored'));
+
+            aTab.href = rawUrl;
+            if (aTrans) aTrans.classList.toggle('hidden', !hasFfmpeg);
+            aHint.textContent = isSeekable
+                ? 'Stored stream · timeline seeking enabled'
+                : 'Compressed stream · plays sequentially (no seeking)';
+
+            audio.onerror = () => {
+                aBox.classList.add('hidden');
+                showUnsupportedError(
+                    `Browser could not play this audio file (${ext.toUpperCase() || 'audio'}). ` +
+                    `Copy the stream URL into VLC/mpv, download it${hasFfmpeg ? ', or click Transcode Live with FFmpeg' : ''}.`,
+                    true
+                );
+            };
             audio.src = rawUrl;
-            document.getElementById('audioPreviewBox').classList.remove('hidden');
+            aBox.classList.remove('hidden');
+        }
+        // 5b. Video (MP4, WebM, MOV, MKV, etc.)
+        else if (file.category === 'video') {
+            const video = document.getElementById('videoPreviewTag');
+            const vBox = document.getElementById('videoPreviewBox');
+            const vHint = document.getElementById('videoPreviewHint');
+            const vTab = document.getElementById('videoOpenNewTab');
+            const vTrans = document.getElementById('videoTranscodeBtn');
+            const isSeekable = (file.archive_type === 'rar' && file.stored) || (file.archive_type === 'zip' && (file.method || '').toLowerCase().includes('stored'));
+
+            vTab.href = rawUrl;
+            if (vTrans) vTrans.classList.toggle('hidden', !hasFfmpeg);
+            if (!isSeekable) {
+                vHint.textContent = 'Compressed stream · sequential only (no seeking — try VLC or Download if blank)';
+            } else if (['.mkv', '.avi', '.wmv', '.flv', '.ts', '.m2ts', '.vob', '.asf'].includes(ext)) {
+                vHint.textContent = 'Stored stream · container/codec support varies by browser (VLC or FFmpeg recommended)';
+            } else {
+                vHint.textContent = 'Stored stream · HTTP Range timeline seeking enabled';
+            }
+
+            video.onerror = () => {
+                vBox.classList.add('hidden');
+                showUnsupportedError(
+                    `Browser could not decode this video (${ext.toUpperCase() || 'video'}). ` +
+                    `Copy the stream URL into VLC/mpv${hasFfmpeg ? ', click Transcode Live with FFmpeg' : ''}, or download it.`,
+                    true
+                );
+            };
+            video.src = rawUrl;
+            vBox.classList.remove('hidden');
         }
         // 6. PDF Documents
         else if (ext === '.pdf') {
@@ -3756,9 +3887,15 @@ HTML_TEMPLATE = r"""
         }
     }
 
-    function showUnsupportedError(msg) {
-        document.getElementById('unsupportedTitle').textContent = 'Preview Unavailable';
-        document.getElementById('unsupportedSub').innerHTML = `${escapeHtml(msg)}<br>Use the <strong>Hex View</strong> tab to inspect binary bytes.`;
+    function showUnsupportedError(msg, isMedia = false) {
+        document.getElementById('unsupportedTitle').textContent = isMedia ? 'Format / Codec Not Supported by Browser' : 'Preview Unavailable';
+        document.getElementById('unsupportedSub').innerHTML = isMedia
+            ? escapeHtml(msg)
+            : `${escapeHtml(msg)}<br>Use the <strong>Hex View</strong> tab to inspect binary bytes.`;
+        const act = document.getElementById('unsupportedActions');
+        const tb = document.getElementById('unsupportedTranscodeBtn');
+        if (act) act.classList.toggle('hidden', !isMedia);
+        if (tb) tb.classList.toggle('hidden', !(isMedia && hasFfmpeg));
         document.getElementById('unsupportedPreviewBox').classList.remove('hidden');
     }
 
@@ -4203,8 +4340,48 @@ MIME_OVERRIDES = {
     '.avif': 'image/avif',
     '.webp': 'image/webp',
     '.svg':  'image/svg+xml',
+    # Audio (overrides broken/missing Windows registry mappings)
+    '.mp3':  'audio/mpeg',
+    '.m4a':  'audio/mp4',
+    '.m4b':  'audio/mp4',
+    '.alac': 'audio/mp4',
+    '.aac':  'audio/aac',
+    '.ogg':  'audio/ogg',
+    '.oga':  'audio/ogg',
+    '.opus': 'audio/ogg; codecs=opus',
+    '.wav':  'audio/wav',
     '.flac': 'audio/flac',
-    '.opus': 'audio/opus',
+    '.weba': 'audio/webm',
+    '.aiff': 'audio/aiff',
+    '.aif':  'audio/aiff',
+    '.wma':  'audio/x-ms-wma',
+    '.caf':  'audio/x-caf',
+    '.amr':  'audio/amr',
+    '.ac3':  'audio/ac3',
+    '.eac3': 'audio/eac3',
+    '.dts':  'audio/vnd.dts',
+    '.mid':  'audio/midi',
+    '.midi': 'audio/midi',
+    # Video
+    '.mp4':  'video/mp4',
+    '.m4v':  'video/mp4',
+    '.webm': 'video/webm',
+    '.mov':  'video/quicktime',
+    '.ogv':  'video/ogg',
+    '.mkv':  'video/x-matroska',
+    '.avi':  'video/x-msvideo',
+    '.wmv':  'video/x-ms-wmv',
+    '.flv':  'video/x-flv',
+    '.f4v':  'video/mp4',
+    '.ts':   'video/mp2t',
+    '.m2ts': 'video/mp2t',
+    '.mts':  'video/mp2t',
+    '.mpg':  'video/mpeg',
+    '.mpeg': 'video/mpeg',
+    '.3gp':  'video/3gpp',
+    '.3g2':  'video/3gpp2',
+    '.vob':  'video/mpeg',
+    '.asf':  'video/x-ms-asf',
     '.pdf':  'application/pdf',
     '.csv':  'text/plain',
 }
@@ -4231,36 +4408,104 @@ def find_rar_entry(url, filename):
     return True, next((f for f in cached['flat_files'] if _norm(f['name']) == wanted), None)
 
 
+_ZIP_DATA_START_CACHE = {}  # (url, header_offset) -> data_start
+_ZIP_DATA_START_LOCK = threading.Lock()
+
+
+def _get_zip_data_start(url, header_offset):
+    key = (url, header_offset)
+    with _ZIP_DATA_START_LOCK:
+        hit = _ZIP_DATA_START_CACHE.get(key)
+        if hit is not None:
+            return hit
+    hdr30 = _fetch_range_retry(url, header_offset, 30)
+    sig, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack('<4sHHHHHIIIHH', hdr30)
+    if sig != b'PK\x03\x04':
+        raise IOError("Invalid ZIP local header signature")
+    data_start = header_offset + 30 + fn_len + ex_len
+    with _ZIP_DATA_START_LOCK:
+        if len(_ZIP_DATA_START_CACHE) >= 512:
+            _ZIP_DATA_START_CACHE.pop(next(iter(_ZIP_DATA_START_CACHE)))
+        _ZIP_DATA_START_CACHE[key] = data_start
+    return data_start
+
+
+def find_ffmpeg():
+    if 'ffmpeg' in _EXTRACTOR_CACHE:
+        return _EXTRACTOR_CACHE['ffmpeg']
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.environ.get("FFMPEG_PATH", ""),
+        os.path.join(here, "ffmpeg.exe"),
+        os.path.join(here, "ffmpeg"),
+        shutil.which("ffmpeg") or "",
+    ]
+    found = next((c for c in candidates if c and os.path.exists(c)), None)
+    _EXTRACTOR_CACHE['ffmpeg'] = found
+    if found:
+        print(f"[media-init] FFmpeg detected (transcode fallback enabled): {found}", flush=True)
+    return found
+
+
 def _parse_single_byte_range(range_hdr, total_size):
-    """Parse HTTP 'Range: bytes=start-end' -> (start, end) inclusive, or None."""
-    if not range_hdr or total_size <= 0:
+    """Parse HTTP 'Range: bytes=start-end' -> (start, end) inclusive, 'invalid' (send 416), or None."""
+    if not range_hdr:
         return None
+    if total_size <= 0:
+        return "invalid"
+    if ',' in range_hdr:
+        return None  # ignore multi-range per RFC 9110 (serve 200)
     m = re.match(r'^\s*bytes=(\d*)-(\d*)\s*$', range_hdr)
     if not m:
         return None
     s_raw, e_raw = m.group(1), m.group(2)
     if not s_raw and not e_raw:
-        return None
+        return "invalid"
     if not s_raw:
         suffix = int(e_raw)
         if suffix <= 0:
-            return None
+            return "invalid"
         return max(0, total_size - suffix), total_size - 1
     start = int(s_raw)
     end = int(e_raw) if e_raw else total_size - 1
     if start >= total_size or end < start:
-        return None
+        return "invalid"
     return start, min(end, total_size - 1)
 
 
 def _stream_exact_range(url, abs_start, length):
+    """Stream [abs_start, abs_start + length) over a single continuous HTTP 206 stream (auto-resumes on drop)."""
     sent = 0
-    chunk_sz = 256 * 1024
+    retries = 0
     while sent < length:
-        n = min(chunk_sz, length - sent)
-        data = _fetch_range_retry(url, abs_start + sent, n)
-        sent += len(data)
-        yield data
+        cur = abs_start + sent
+        end = abs_start + length - 1
+        try:
+            with borrow_session() as s:
+                with s.get(url, headers={"Range": f"bytes={cur}-{end}", "Accept-Encoding": "identity"},
+                           stream=True, timeout=NETWORK_TIMEOUT) as r:
+                    if r.status_code != 206:
+                        raise IOError(f"HTTP {r.status_code} (expected 206)")
+                    for chunk in r.iter_content(64 * 1024):
+                        if not chunk:
+                            continue
+                        rem = length - sent
+                        if rem <= 0:
+                            break
+                        if len(chunk) > rem:
+                            chunk = chunk[:rem]
+                        sent += len(chunk)
+                        retries = 0
+                        yield chunk
+            if sent < length:
+                raise IOError(f"Stream ended early at {sent}/{length} bytes")
+        except GeneratorExit:
+            return
+        except Exception:
+            retries += 1
+            if retries > MAX_MEMBER_RETRIES:
+                raise
+            time.sleep(min(2 ** retries, 10))
 
 
 def fetch_range(url, off, n):
@@ -4397,6 +4642,8 @@ def api_raw():
             return block, 400
         if f_obj.get('stored'):
             br = _parse_single_byte_range(request.headers.get('Range'), f_obj['size'])
+            if br == "invalid":
+                return Response(status=416, headers={"Content-Range": f"bytes */{f_obj['size']}", "Accept-Ranges": "bytes"})
             if br is not None:
                 start, end = br
                 length = end - start + 1
@@ -4410,7 +4657,7 @@ def api_raw():
                                 status=206, headers=hdrs)
             hdrs = dict(sec_headers, **{"Content-Type": mime, "Content-Length": str(f_obj['size']), "Accept-Ranges": "bytes"})
             return Response(stream_with_context(stream_rar_member(url, f_obj)), headers=hdrs)
-        hdrs = dict(sec_headers, **{"Content-Type": mime, "Content-Length": str(f_obj['size'])})
+        hdrs = dict(sec_headers, **{"Content-Type": mime, "Content-Length": str(f_obj['size']), "Accept-Ranges": "none"})
         return Response(stream_with_context(stream_rar_extracted_entry(url, f_obj, f_obj['name'])), headers=hdrs)
 
     cached = _get_cache_entry(url)
@@ -4418,14 +4665,15 @@ def api_raw():
     if zinfo is not None:
         if zinfo.compress_type == 0:
             br = _parse_single_byte_range(request.headers.get('Range'), zinfo.file_size)
+            if br == "invalid":
+                return Response(status=416, headers={"Content-Range": f"bytes */{zinfo.file_size}", "Accept-Ranges": "bytes"})
             if br is not None:
                 start, end = br
                 length = end - start + 1
-                hdr30 = _fetch_range_retry(url, zinfo.header_offset, 30)
-                sig, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack('<4sHHHHHIIIHH', hdr30)
-                if sig != b'PK\x03\x04':
-                    return "Invalid ZIP local header", 500
-                data_start = zinfo.header_offset + 30 + fn_len + ex_len
+                try:
+                    data_start = _get_zip_data_start(url, zinfo.header_offset)
+                except Exception as e:
+                    return f"Invalid ZIP local header: {e}", 500
                 hdrs = dict(sec_headers, **{
                     "Content-Type": mime,
                     "Content-Length": str(length),
@@ -4434,13 +4682,14 @@ def api_raw():
                 })
                 return Response(stream_with_context(_stream_exact_range(url, data_start + start, length)),
                                 status=206, headers=hdrs)
-        hdrs = dict(sec_headers, **{"Content-Type": mime, "Content-Length": str(zinfo.file_size)})
-        if zinfo.compress_type == 0:
-            hdrs["Accept-Ranges"] = "bytes"
+        hdrs = dict(sec_headers, **{
+            "Content-Type": mime,
+            "Content-Length": str(zinfo.file_size),
+            "Accept-Ranges": "bytes" if zinfo.compress_type == 0 else "none",
+        })
         return Response(stream_with_context(_iter_zip_member_direct(url, zinfo)), headers=hdrs)
 
-
-    # ZIP File streaming
+    # ZIP File streaming (cache-miss fallback)
     try:
         rz = RemoteZip(url, headers=DEFAULT_HEADERS, timeout=NETWORK_TIMEOUT, support_suffix_range=False)
         stream = rz.open(filename)
@@ -4448,16 +4697,146 @@ def api_raw():
         def generate():
             try:
                 while True:
-                    chunk = stream.read(16384)
-                    if not chunk: break
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
                     yield chunk
             finally:
                 stream.close()
                 rz.close()
 
-        return Response(stream_with_context(generate()), headers={"Content-Type": mime, "Cache-Control": "public, max-age=3600"})
+        hdrs = dict(sec_headers, **{"Content-Type": mime, "Accept-Ranges": "none"})
+        return Response(stream_with_context(generate()), headers=hdrs)
     except Exception as e:
         return f"Error streaming file: {str(e)}", 500
+
+
+@app.route('/api/capabilities', methods=['GET'])
+def api_capabilities():
+    return jsonify(ffmpeg=bool(find_ffmpeg()))
+
+
+@app.route('/api/transcode', methods=['GET'])
+def api_transcode():
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return "FFmpeg is not installed on the server (set FFMPEG_PATH or install ffmpeg).", 404
+    url = request.args.get('url')
+    filename = request.args.get('filename')
+    kind = request.args.get('kind', 'video')
+    if not url or not filename:
+        return "Missing parameters", 400
+    try:
+        _validate_public_url(url)
+        url = resolve_download_url(url)
+        _validate_public_url(url)
+    except ValueError as e:
+        return str(e), 400
+
+    # Resolve source byte generator (stored/compressed RAR or ZIP)
+    is_rar, f_obj = find_rar_entry(url, filename)
+    src_gen = None
+    if is_rar:
+        if not f_obj:
+            return "File not found in archive", 404
+        block = rar_entry_blocker(f_obj)
+        if block:
+            return block, 400
+        src_gen = (stream_rar_member(url, f_obj) if f_obj.get('stored')
+                   else stream_rar_extracted_entry(url, f_obj, f_obj['name']))
+    else:
+        cached = _get_cache_entry(url)
+        zinfo = cached.get('zip_infos', {}).get(_norm(filename)) if cached else None
+        if zinfo is not None:
+            if zinfo.flag_bits & 0x1:
+                return "File is password protected", 400
+            if zinfo.compress_type == 0:
+                data_start = _get_zip_data_start(url, zinfo.header_offset)
+                src_gen = _stream_exact_range(url, data_start, zinfo.file_size)
+            else:
+                src_gen = _iter_zip_member_direct(url, zinfo)
+        else:
+            rz = RemoteZip(url, headers=DEFAULT_HEADERS, timeout=NETWORK_TIMEOUT, support_suffix_range=False)
+            stream = rz.open(filename)
+
+            def _fb():
+                try:
+                    while True:
+                        c = stream.read(65536)
+                        if not c:
+                            break
+                        yield c
+                finally:
+                    stream.close()
+                    rz.close()
+
+            src_gen = _fb()
+
+    if kind == 'audio':
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+               "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1"]
+        mime = "audio/mpeg"
+    else:
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+               "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-pix_fmt", "yuv420p",
+               "-c:a", "aac", "-b:a", "128k",
+               "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"]
+        mime = "video/mp4"
+
+    def generate():
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stop_ev = threading.Event()
+
+        def _feed():
+            try:
+                for chunk in src_gen:
+                    if stop_ev.is_set():
+                        break
+                    proc.stdin.write(chunk)
+            except (BrokenPipeError, OSError, Exception):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+        def _drain_err():
+            try:
+                proc.stderr.read()
+            except Exception:
+                pass
+
+        ft = threading.Thread(target=_feed, daemon=True)
+        et = threading.Thread(target=_drain_err, daemon=True)
+        ft.start()
+        et.start()
+        try:
+            while True:
+                out = proc.stdout.read(65536)
+                if not out:
+                    break
+                yield out
+        finally:
+            stop_ev.set()
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            ft.join(timeout=2)
+            et.join(timeout=1)
+
+    return Response(stream_with_context(generate()), headers={
+        "Content-Type": mime,
+        "Accept-Ranges": "none",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Accel-Buffering": "no",
+    })
 
 
 def _cache_preview(key, payload):
