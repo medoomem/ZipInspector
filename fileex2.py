@@ -2715,18 +2715,34 @@ HTML_TEMPLATE = r"""
         const tUrl = `/api/transcode?url=${encodeURIComponent(state.url)}&filename=${encodeURIComponent(state.activeFile.name)}&kind=${encodeURIComponent(kind)}`;
         document.getElementById('unsupportedPreviewBox').classList.add('hidden');
         if (kind === 'audio') {
+            const aBox = document.getElementById('audioPreviewBox');
             const audio = document.getElementById('audioPreviewTag');
+            const btn = document.getElementById('audioTranscodeBtn');
             document.getElementById('audioPreviewHint').textContent = 'Live-transcoding to MP3 via FFmpeg (no seeking)';
-            audio.onerror = () => showUnsupportedError('FFmpeg failed to transcode this audio stream.');
+            if (btn) { btn.textContent = 'Back to direct stream'; btn.onclick = () => { btn.textContent = 'Transcode (MP3)'; btn.onclick = () => startFfmpegTranscode('audio'); loadPreviewContent(state.activeFile); }; }
+            audio.onerror = () => {
+                aBox.classList.add('hidden');
+                showUnsupportedError('FFmpeg failed to transcode this audio stream. Copy URL for VLC/mpv or download it.', true);
+                const tb = document.getElementById('unsupportedTranscodeBtn');
+                if (tb) tb.classList.add('hidden');
+            };
             audio.src = tUrl;
-            document.getElementById('audioPreviewBox').classList.remove('hidden');
+            aBox.classList.remove('hidden');
             audio.play().catch(() => {});
         } else {
+            const vBox = document.getElementById('videoPreviewBox');
             const video = document.getElementById('videoPreviewTag');
+            const btn = document.getElementById('videoTranscodeBtn');
             document.getElementById('videoPreviewHint').textContent = 'Live-transcoding to H.264/AAC via FFmpeg (no seeking)';
-            video.onerror = () => showUnsupportedError('FFmpeg failed to transcode this video stream (e.g. non-faststart MP4 piped to stdin). Download or open in VLC.');
+            if (btn) { btn.textContent = 'Back to direct stream'; btn.onclick = () => { btn.textContent = 'Transcode (H.264)'; btn.onclick = () => startFfmpegTranscode('video'); loadPreviewContent(state.activeFile); }; }
+            video.onerror = () => {
+                vBox.classList.add('hidden');
+                showUnsupportedError('FFmpeg failed to transcode this video stream (e.g. non-faststart MP4 piped to stdin). Download or copy URL for VLC/mpv.', true);
+                const tb = document.getElementById('unsupportedTranscodeBtn');
+                if (tb) tb.classList.add('hidden');
+            };
             video.src = tUrl;
-            document.getElementById('videoPreviewBox').classList.remove('hidden');
+            vBox.classList.remove('hidden');
             video.play().catch(() => {});
         }
     }
@@ -3736,7 +3752,7 @@ HTML_TEMPLATE = r"""
             const isSeekable = (file.archive_type === 'rar' && file.stored) || (file.archive_type === 'zip' && (file.method || '').toLowerCase().includes('stored'));
 
             aTab.href = rawUrl;
-            if (aTrans) aTrans.classList.toggle('hidden', !hasFfmpeg);
+            if (aTrans) { aTrans.textContent = 'Transcode (MP3)'; aTrans.onclick = () => startFfmpegTranscode('audio'); aTrans.classList.toggle('hidden', !hasFfmpeg); }
             aHint.textContent = isSeekable
                 ? 'Stored stream · timeline seeking enabled'
                 : 'Compressed stream · plays sequentially (no seeking)';
@@ -3762,7 +3778,7 @@ HTML_TEMPLATE = r"""
             const isSeekable = (file.archive_type === 'rar' && file.stored) || (file.archive_type === 'zip' && (file.method || '').toLowerCase().includes('stored'));
 
             vTab.href = rawUrl;
-            if (vTrans) vTrans.classList.toggle('hidden', !hasFfmpeg);
+            if (vTrans) { vTrans.textContent = 'Transcode (H.264)'; vTrans.onclick = () => startFfmpegTranscode('video'); vTrans.classList.toggle('hidden', !hasFfmpeg); }
             if (!isSeekable) {
                 vHint.textContent = 'Compressed stream · sequential only (no seeking — try VLC or Download if blank)';
             } else if (['.mkv', '.avi', '.wmv', '.flv', '.ts', '.m2ts', '.vob', '.asf'].includes(ext)) {
@@ -4434,13 +4450,32 @@ def find_ffmpeg():
     if 'ffmpeg' in _EXTRACTOR_CACHE:
         return _EXTRACTOR_CACHE['ffmpeg']
     here = os.path.dirname(os.path.abspath(__file__))
+    winget_ff = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links", "ffmpeg.exe")
     candidates = [
         os.environ.get("FFMPEG_PATH", ""),
         os.path.join(here, "ffmpeg.exe"),
         os.path.join(here, "ffmpeg"),
+        winget_ff,
         shutil.which("ffmpeg") or "",
     ]
-    found = next((c for c in candidates if c and os.path.exists(c)), None)
+    found = None
+    seen = set()
+    for c in candidates:
+        if not c or not os.path.exists(c):
+            continue
+        rp = os.path.realpath(c)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        try:
+            r = subprocess.run([c, "-version"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+            txt = (r.stdout + r.stderr).decode("utf-8", errors="ignore").lower()
+            if r.returncode == 0 and "ffmpeg version" in txt:
+                found = c
+                break
+        except Exception:
+            continue
     _EXTRACTOR_CACHE['ffmpeg'] = found
     if found:
         print(f"[media-init] FFmpeg detected (transcode fallback enabled): {found}", flush=True)
@@ -4803,7 +4838,9 @@ def api_transcode():
 
         def _drain_err():
             try:
-                proc.stderr.read()
+                err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                if err:
+                    print(f"[ffmpeg] {os.path.basename(_norm(filename))}: {err}", flush=True)
             except Exception:
                 pass
 
