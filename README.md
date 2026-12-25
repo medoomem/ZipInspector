@@ -2,6 +2,8 @@
 
 A self-contained **Flask** web application for browsing, searching, previewing, and downloading individual files or folders from remote **ZIP** and **RAR (RAR4/RAR5)** archives over HTTP/HTTPS **without downloading the entire archive**.
 
+**[Environment Variables](#environment-variables) · [Quick Start](#quick-start) · [Requirements](#requirements) · [Deployment Note](#deployment-note) · [Features](#features) · [License](#license)**
+
 It uses **HTTP Range Requests (`206 Partial Content`)** to read only archive headers, directory indexes, and the specific byte ranges needed for each file.
 
 ---
