@@ -103,7 +103,7 @@ EXT_CATEGORIES = {
               '.wv', '.ape', '.alac', '.mid', '.midi'},
     'video': {'.mp4', '.m4v', '.webm', '.mov', '.ogv', '.mkv', '.avi',
               '.wmv', '.flv', '.f4v', '.ts', '.m2ts', '.mts', '.mpg', '.mpeg',
-              '.3gp', '.3g2', '.vob', '.asf', '.divx'},
+              '.3gp', '.3g2', '.vob', '.asf', '.divx', '.bik', '.bk2'},
     'code': {'.py', '.js', '.ts', '.html', '.css', '.json', '.yaml', '.yml', '.xml', '.sh',
              '.bat', '.ps1', '.c', '.cpp', '.h', '.hpp', '.rs', '.go', '.java', '.php',
              '.rb', '.sql', '.toml', '.ini', '.cfg', '.conf', '.env', '.vue', '.jsx', '.tsx', '.lua',
@@ -1436,8 +1436,11 @@ def find_bsdtar():
     if os.environ.get("RAR_DISABLE_BSDTAR", "0") == "1":
         _EXTRACTOR_CACHE['bsdtar'] = None
         return None
+    here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         os.environ.get("RAR_BSDTAR", ""),
+        os.path.join(here, "bsdtar.exe"),
+        os.path.join(here, "bsdtar"),
         shutil.which("bsdtar") or "",
         r"C:\Windows\System32\tar.exe",
         shutil.which("tar") or "",
@@ -1847,7 +1850,7 @@ def _stream_via_bsdtar_stdin(bsdtar, url, fetch_start, target_end, fmt, is_solid
     base_name = os.path.basename(_norm(filename))
     try:
         while True:
-            chunk = proc.stdout.read(256 * 1024)
+            chunk = proc.stdout.read(65536)
             if not chunk:
                 break
             sent += len(chunk)
@@ -1991,18 +1994,24 @@ def stream_rar_extracted_entry(url, f_obj, filename, result=None):
     raise RuntimeError("RAR extraction failed.")
 
 
-def extract_rar_entry_bytes(url, f_obj, filename, max_bytes=None):
-    """Extract a RAR entry into memory (optionally truncated to max_bytes for previews)."""
+def extract_rar_entry_bytes(url, f_obj, filename, max_bytes=None, verify=True):
+    """Extract a RAR entry into memory (optionally truncated to max_bytes).
+    When verify=False and max_bytes is set, stops and closes the stream as soon as enough bytes arrive."""
     chunks = []
     collected = 0
-    for chunk in stream_rar_extracted_entry(url, f_obj, filename):
-        if max_bytes is None:
-            chunks.append(chunk)
-        elif collected < max_bytes:
-            take = chunk[:max_bytes - collected]
-            chunks.append(take)
-            collected += len(take)
-        # Continue consuming remaining chunks so CRC32 verification completes
+    gen = stream_rar_extracted_entry(url, f_obj, filename)
+    try:
+        for chunk in gen:
+            if max_bytes is None:
+                chunks.append(chunk)
+            elif collected < max_bytes:
+                take = chunk[:max_bytes - collected]
+                chunks.append(take)
+                collected += len(take)
+                if not verify and collected >= max_bytes:
+                    break
+    finally:
+        gen.close()
     return b"".join(chunks)
 
 
@@ -3768,7 +3777,45 @@ HTML_TEMPLATE = r"""
             audio.src = rawUrl;
             aBox.classList.remove('hidden');
         }
-        // 5b. Video (MP4, WebM, MOV, MKV, etc.)
+        // 5b. Bink Video (.bik / .bk2): detect Bink 1 (BIK*) vs Bink 2 (KB2*)
+        else if (file.category === 'video' && (ext === '.bik' || ext === '.bk2')) {
+            loader.classList.remove('hidden');
+            try {
+                const res = await fetch(`/api/bink_info?url=${encodeURIComponent(state.url)}&filename=${encodeURIComponent(file.name)}`);
+                const info = res.ok ? await res.json() : { kind: ext === '.bk2' ? 'bink2' : 'unknown', sig: '' };
+                loader.classList.add('hidden');
+                const sigLabel = info.sig ? ` (${info.sig})` : '';
+
+                if (info.kind === 'bink2') {
+                    showUnsupportedError(
+                        `Bink 2 video${sigLabel} is not supported by browsers, FFmpeg, or VLC. ` +
+                        `Download it and play locally with RAD Video Tools (binkplay).`,
+                        false
+                    );
+                } else if (info.kind === 'bink1') {
+                    if (hasFfmpeg) {
+                        startFfmpegTranscode('video');
+                        document.getElementById('videoPreviewHint').textContent =
+                            `Bink 1${sigLabel} · live-transcoding to H.264/AAC via FFmpeg (no seeking)`;
+                    } else {
+                        showUnsupportedError(
+                            `Bink 1 video${sigLabel} cannot play natively in browsers. ` +
+                            `Copy the stream URL into VLC/mpv, install FFmpeg for live transcoding, or download it.`,
+                            true
+                        );
+                    }
+                } else {
+                    showUnsupportedError(
+                        `Unrecognized Bink signature${sigLabel}. Try downloading or opening in VLC / RAD Video Tools.`,
+                        true
+                    );
+                }
+            } catch (e) {
+                loader.classList.add('hidden');
+                showUnsupportedError(`Could not inspect Bink header: ${e.message}`, true);
+            }
+        }
+        // 5c. Video (MP4, WebM, MOV, MKV, etc.)
         else if (file.category === 'video') {
             const video = document.getElementById('videoPreviewTag');
             const vBox = document.getElementById('videoPreviewBox');
@@ -4398,6 +4445,8 @@ MIME_OVERRIDES = {
     '.3g2':  'video/3gpp2',
     '.vob':  'video/mpeg',
     '.asf':  'video/x-ms-asf',
+    '.bik':  'video/x-bink',
+    '.bk2':  'video/x-bink2',
     '.pdf':  'application/pdf',
     '.csv':  'text/plain',
 }
@@ -4751,6 +4800,62 @@ def api_capabilities():
     return jsonify(ffmpeg=bool(find_ffmpeg()))
 
 
+@app.route('/api/bink_info', methods=['GET'])
+def api_bink_info():
+    url = request.args.get('url')
+    filename = request.args.get('filename')
+    if not url or not filename:
+        return jsonify(error="Missing parameters"), 400
+    try:
+        _validate_public_url(url)
+        url = resolve_download_url(url)
+        _validate_public_url(url)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+
+    cache_key = (url, _norm(filename), 'bink')
+    with _PREVIEW_CACHE_LOCK:
+        if cache_key in _PREVIEW_CACHE:
+            return jsonify(_PREVIEW_CACHE[cache_key])
+
+    head = b""
+    try:
+        is_rar, f_obj = find_rar_entry(url, filename)
+        if is_rar:
+            if not f_obj:
+                return jsonify(error="File not found in archive"), 404
+            block = rar_entry_blocker(f_obj)
+            if block:
+                return jsonify(error=block), 400
+            if f_obj.get('stored'):
+                n = min(4, f_obj['size'])
+                head = _fetch_range_retry(url, f_obj['offset'], n) if n > 0 else b""
+            else:
+                head = extract_rar_entry_bytes(url, f_obj, f_obj['name'], max_bytes=4, verify=False)
+        else:
+            cached = _get_cache_entry(url)
+            zinfo = cached.get('zip_infos', {}).get(_norm(filename)) if cached else None
+            if zinfo is not None:
+                if zinfo.flag_bits & 0x1:
+                    return jsonify(error="File is password protected"), 400
+                head = b"".join(_iter_zip_member_direct(url, zinfo, limit=4))
+            else:
+                with RemoteZip(url, headers=DEFAULT_HEADERS, timeout=NETWORK_TIMEOUT, support_suffix_range=False) as rz:
+                    with rz.open(filename) as f:
+                        head = f.read(4)
+    except Exception as e:
+        return jsonify(error=str(e)), 500
+
+    sig = "".join(chr(b) if 32 <= b < 127 else "." for b in head[:4])
+    if head[:3] == b"BIK":
+        payload = {"kind": "bink1", "sig": sig, "playable_via_ffmpeg": bool(find_ffmpeg())}
+    elif head[:3] == b"KB2":
+        payload = {"kind": "bink2", "sig": sig, "playable_via_ffmpeg": False}
+    else:
+        payload = {"kind": "unknown", "sig": sig, "playable_via_ffmpeg": False}
+    return _cache_preview(cache_key, payload)
+
+
 @app.route('/api/transcode', methods=['GET'])
 def api_transcode():
     ffmpeg = find_ffmpeg()
@@ -4934,7 +5039,7 @@ def api_view():
             if f_obj.get('stored'):
                 data = fetch_range(url, off, min(LIMIT, f_obj['size'])) if f_obj['size'] > 0 else b""
             else:
-                data = extract_rar_entry_bytes(url, f_obj, f_obj['name'], max_bytes=LIMIT)
+                data = extract_rar_entry_bytes(url, f_obj, f_obj['name'], max_bytes=LIMIT, verify=(f_obj['size'] <= 2 * 1024 * 1024))
         except Exception as e:
             return jsonify(error=f"{e}"), 400
         try:
@@ -5461,7 +5566,7 @@ def download():
         if f_obj.get('stored'):
             gen = stream_rar_member(url, f_obj)
         else:
-            if not find_rar_extractor():
+            if not find_rar_extractor() and not find_bsdtar():
                 return ("No RAR-capable extractor found on server. Install unrar or 7zz/7z "
                         "(with RAR5 support), or set the RAR_EXTRACTOR environment variable."), 400
             gen = stream_rar_extracted_entry(url, f_obj, f_obj['name'])
